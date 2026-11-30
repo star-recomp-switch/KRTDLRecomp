@@ -72,9 +72,13 @@ jobs:
             ninja-build \
             libsdl2-dev \
             libvulkan-dev \
-            libvulkan-dev \
             libopus-dev \
-            libffmpeg-dev \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libswresample-dev \
+            libswscale-dev \
+            libavfilter-dev \
             libzstd-dev \
             libcapstone-dev \
             nlohmann-json3-dev \
