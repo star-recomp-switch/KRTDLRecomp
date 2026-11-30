@@ -32,7 +32,7 @@ static bool create_directories(const std::string& path) {
     for (char c : path) {
         if (c == '/' || c == '\\') {
             if (!current.empty() && !path_exists(current)) {
-                if (mkdir(current.c_str()) != 0 && errno != EEXIST) return false;
+                if (mkdir(current.c_str(), 0755) != 0 && errno != EEXIST) return false;
             }
         }
         current += c;
