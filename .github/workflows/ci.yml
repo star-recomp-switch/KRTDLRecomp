@@ -84,6 +84,7 @@ jobs:
             libswscale-dev \
             libavfilter-dev \
             libzstd-dev \
+            pkg-config \
             libcapstone-dev \
             nlohmann-json3-dev \
             libssl-dev \
