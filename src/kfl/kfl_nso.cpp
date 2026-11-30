@@ -56,14 +56,22 @@ static bool create_directories(const std::string& path) {
     for (char c : path) {
         if (c == '/' || c == '\\') {
             if (!current.empty() && !path_exists(current)) {
+#ifdef _WIN32
+                if (_mkdir(current.c_str()) != 0 && errno != EEXIST) return false;
+#else
                 if (mkdir(current.c_str(), 0755) != 0 && errno != EEXIST) return false;
+#endif
             }
         }
         current += c;
     }
     // Create the final path
     if (!path_exists(path)) {
-        if (mkdir(path.c_str()) != 0 && errno != EEXIST) return false;
+#ifdef _WIN32
+        if (_mkdir(path.c_str()) != 0 && errno != EEXIST) return false;
+#else
+        if (mkdir(path.c_str(), 0755) != 0 && errno != EEXIST) return false;
+#endif
     }
     return true;
 }
