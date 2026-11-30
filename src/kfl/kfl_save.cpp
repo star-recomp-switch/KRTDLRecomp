@@ -15,6 +15,9 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <dirent.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 namespace krdtl::kfl {
 

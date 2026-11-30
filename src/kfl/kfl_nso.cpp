@@ -10,6 +10,9 @@
 #include <sys/stat.h>
 #include <openssl/sha.h>
 #include <errno.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 namespace krdtl::kfl {
 
