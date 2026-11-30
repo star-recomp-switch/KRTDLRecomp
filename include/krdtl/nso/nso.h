@@ -63,7 +63,14 @@ struct NsoHeader {
     uint32_t version;
 
     // Flags at offset 0x0C
+    // Bits 0-2: Compressed (Text, Rodata, Data)
+    // Bits 3-5: Encrypted (Text, Rodata, Data)
     uint32_t flags;
+
+    // Encrypted flags (parsed from flags)
+    bool text_encrypted = false;
+    bool rodata_encrypted = false;
+    bool data_encrypted = false;
 
     // Reserved at 0x10 (4 bytes)
     uint32_t reserved_0x10;
@@ -169,8 +176,19 @@ public:
     // Get last error
     std::string get_last_error() const { return last_error_; }
 
+    // Set NSO decryption key (16 bytes for AES-128-CTR)
+    // For games without titlekey crypto, use key_area_key_application_00 (first 16 bytes)
+    void set_decryption_key(std::span<const uint8_t, 16> key) {
+        for (size_t i = 0; i < 16; ++i) decryption_key_[i] = key[i];
+        has_decryption_key_ = true;
+    }
+    bool has_decryption_key() const { return has_decryption_key_; }
+
 private:
     std::string last_error_;
+    std::array<uint8_t, 16> decryption_key_{};
+    bool has_decryption_key_ = false;
+    NsoHeader module_header_{};  // Store header for section encryption flags
 
     // Read and validate header
     bool read_header(std::span<const uint8_t> buffer, NsoModule& module, size_t& offset);

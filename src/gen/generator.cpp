@@ -284,7 +284,8 @@ bool Generator::ParseKeys() {
         "master_key_0E",
         "master_key_0F",
         "titlekek_source",
-        "header_key_source"
+        "header_key_source",
+        "key_area_key_application_00"
     };
 
     for (const auto& req : required_keys) {
@@ -361,6 +362,23 @@ bool Generator::ProcessModule(const NsoModule& module) {
 
     // Parse NSO file
     krdtl::nso::NsoParser parser;
+
+    // Set NSO decryption key if available (for encrypted NSOs)
+    // For games without titlekey crypto (like KRTDL), use key_area_key_application_00
+    auto it = keys_.find("key_area_key_application_00");
+    if (it != keys_.end() && it->second.size() >= 32) {
+        // Parse hex string to bytes (first 16 bytes for AES-128)
+        std::array<uint8_t, 16> nso_key{};
+        for (size_t i = 0; i < 16; ++i) {
+            std::string byte_str = it->second.substr(i * 2, 2);
+            nso_key[i] = static_cast<uint8_t>(std::stoul(byte_str, nullptr, 16));
+        }
+        parser.set_decryption_key(nso_key);
+        std::cout << "[Generator] Set NSO decryption key from key_area_key_application_00\n";
+    } else {
+        std::cout << "[Generator] No NSO decryption key available (key_area_key_application_00 not found)\n";
+    }
+
     auto nso_result = parser.parse_file(module.path.c_str());
     if (!nso_result.has_value()) {
         std::cerr << "[Generator] Failed to parse NSO: " << parser.get_last_error() << "\n";
