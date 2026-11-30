@@ -1,8 +1,9 @@
 # FindZstd.cmake - Cross-platform Zstd detection
 # Creates consistent target alias 'Zstd::Zstd' across platforms
 
-# First try standard find_package (works on MSYS2 with libzstd-dev)
-find_package(Zstd QUIET)
+# First try standard find_package with CONFIG mode (uses system-provided config file, not our Find module)
+# This avoids infinite recursion when our own FindZstd.cmake is in CMAKE_MODULE_PATH
+find_package(Zstd CONFIG QUIET)
 
 if(NOT Zstd_FOUND)
     # Fallback: try pkg-config (Linux)
