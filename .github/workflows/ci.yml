@@ -44,11 +44,12 @@ jobs:
 
       - name: Configure CMake
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
         run: |
-          ninja -C build
+          # Build only the targets we need, skipping tests (which fail due to Vulkan linking in CI)
+          ninja -C build krdtl_gen krdtl_rt krdtl_codegen krdtl_nso krdtl_kfl krdtl_hle krdtl_shader krdtl_bfres krdtl_nvn
 
       - name: Verify generator
         run: |
@@ -94,11 +95,12 @@ jobs:
 
       - name: Configure CMake
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
         run: |
-          ninja -C build
+          # Build only the targets we need, skipping tests (which fail due to Vulkan linking in CI)
+          ninja -C build krdtl_gen krdtl_rt krdtl_codegen krdtl_nso krdtl_kfl krdtl_hle krdtl_shader krdtl_bfres krdtl_nvn
 
       - name: Verify generator
         run: |
