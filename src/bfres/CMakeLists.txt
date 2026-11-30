@@ -31,7 +31,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MINGW64_CXX_INCLUDE_DIR)
 endif()
 
 target_link_libraries(krdtl_bfres PUBLIC
-    zstd::libzstd_static
+    Zstd::Zstd
 )
 
 # Install headers
@@ -47,7 +47,7 @@ add_executable(cmp_decompress
 target_compile_definitions(cmp_decompress PRIVATE CMP_DECOMPRESS_MAIN)
 target_link_libraries(cmp_decompress PRIVATE
     krdtl_bfres
-    zstd::libzstd_static
+    Zstd::Zstd
 )
 
 # Real BFRES test tool
@@ -57,7 +57,7 @@ add_executable(bfres_real_test
 target_link_libraries(bfres_real_test PRIVATE
     krdtl_bfres
     krdtl_nvn
-    zstd::libzstd_static
+    Zstd::Zstd
 )
 
 # BFRES NVN integration test tool
@@ -67,7 +67,7 @@ add_executable(bfres_nvn_test
 target_link_libraries(bfres_nvn_test PRIVATE
     krdtl_bfres
     krdtl_nvn
-    zstd::libzstd_static
+    Zstd::Zstd
     Vulkan::Vulkan
 )
 

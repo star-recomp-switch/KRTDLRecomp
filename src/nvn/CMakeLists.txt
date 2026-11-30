@@ -34,7 +34,7 @@ target_link_libraries(krdtl_nvn PUBLIC
     krdtl_bfres
     Vulkan::Vulkan
     VMA::VMA
-    zstd::libzstd_static
+    Zstd::Zstd
 )
 
 # Add shader module include directory
