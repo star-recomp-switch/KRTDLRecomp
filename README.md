@@ -5,8 +5,46 @@
 ![License](https://img.shields.io/badge/License-MIT%20%2F%20GPL--3.0-blue.svg)
 ![C++ Standard](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey.svg)
+![Version](https://img.shields.io/badge/Version-0.2.0-brightgreen.svg)
 
-Static recompilation pipeline for **Kirby's Return to Dream Land Deluxe** (Nintendo Switch) → native Windows x86-64.
+Static recompilation pipeline for **Kirby's Return to Dream Land Deluxe** (Nintendo Switch) → native Windows x86-64 / Linux x86-64.
+
+## 🎉 **NEW in v0.2.0: Complete Windows Distribution!**
+
+**No more compiling runtime libraries!** Download the complete distribution package and start generating code immediately.
+
+### 📦 Download: [KRTDLRecomp v0.2.0 - Complete Windows Distribution](https://github.com/star-recomp-switch/KRTDLRecomp/releases/tag/v0.2.0)
+
+**Download:** `krdtlrecomp-windows-v0.1.0-full.zip` (3.3 MB)
+
+### ✅ What's in the Distribution Package
+- **Generator**: `bin/krdtl_gen.exe` - Ready to run
+- **Pre-built Static Libraries (20+)**: All runtime libraries pre-compiled (KRTDL + SwitchRecomp core)
+- **Public Headers**: `include/krdtl/` - All public APIs
+- **Pre-translated Shaders**: 30 SPIR-V shaders + pipeline cache
+- **Build System**: `CMakeLists.txt` template + comprehensive `README.md`
+
+### 🚀 Quick Start with Distribution Package
+```cmd
+# 1. Extract
+unzip krdtlrecomp-windows-v0.1.0-full.zip
+
+# 2. Generate native code from your legal game dump
+bin\krdtl_gen.exe --exefs "C:\ExeFS" --romfs "C:\RomFS" --keys "C:\prod.keys" --out "C:\output\krdtl"
+
+# 3. Build the native game
+cd C:\output\krdtl
+mkdir build && cd build
+cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRTDL_RUNTIME_DIR=..\..\krdtlrecomp-windows ..
+ninja
+
+# 4. Play!
+.\bin\krdtl_game.exe
+```
+
+**No compilation of runtime libraries required!** Everything is pre-built.
+
+---
 
 ## Status
 **Milestone 6 Complete** — ARM64→IR→C pipeline, shader translation (NVN→SPIR-V), NVN command translation, KFL module loader stub.
@@ -18,6 +56,8 @@ Static recompilation pipeline for **Kirby's Return to Dream Land Deluxe** (Ninte
 - ✅ **NVN resource manager BFRES integration** — Automatic `.cmp` decompression, texture loading with ASTC→BC7 transcoding at upload time
 - ✅ **E2E test temp file fix** — Resolved "Cannot create temporary file in C:\WINDOWS" by setting TMP/TEMP to build directory
 - ✅ **Decoder unit tests** — 5 tests validating AArch64 instruction decoding against canonical encodings
+- ✅ **v0.2.0 Release** — Complete Windows distribution package (3.3 MB) with all pre-built libraries
+- ✅ **CI/CD Pipeline** — Windows + Linux CI with automated testing
 
 ## Objective
 Translate the game's AArch64 executable code to native x86-64 ahead of time, reimplement required Horizon OS services (NVN graphics, audio, filesystem, input) atop Windows/Vulkan/SDL2, and allow users to build the game locally from their **own legally obtained** game files.
