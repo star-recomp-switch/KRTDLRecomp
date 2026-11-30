@@ -953,7 +953,7 @@ bool Generator::WriteProvenance() {
     out << "build_timestamp = \"" << GetCurrentTimestamp() << "\"\n\n";
 
     out << "[game]\n";
-    out << "title_id = \"0100B6C0115A4000\"\n";
+    out << "title_id = \"0100B6701432C000\"\n";
     out << "title_name = \"Kirby's Return to Dream Land Deluxe\"\n";
     out << "region = \"ALL\"\n\n";
 
