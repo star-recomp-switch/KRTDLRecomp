@@ -148,7 +148,7 @@ if(MSVC)
 else()
   # Remove -Wpedantic as it's too aggressive for system headers
   # Add specific warning suppressions for system header issues
-  add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-character-conversion -Wno-c++17-attribute-extensions -Wno-c++20-attribute-extensions -Wno-c2y-extensions -Wno-invalid-constexpr -Wno-unknown-warning-option -Wno-deprecated-builtins -Wno-suggest-override -Wno-shorten-64-to-32 -Wno-old-style-cast -Wno-unused-lambda-capture -Wno-shadow -Wno-unused-but-set-variable -Winconsistent-missing-override -Wno-switch -Wno-keyword-compat -Wno-c++14-attribute-extensions)
+  add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-character-conversion -Wno-c++17-attribute-extensions -Wno-c++20-attribute-extensions -Wno-c2y-extensions -Wno-invalid-constexpr -Wno-unknown-warning-option -Wno-deprecated-builtins -Wno-suggest-override -Wno-shorten-64-to-32 -Wno-old-style-cast -Wno-unused-lambda-capture -Wno-shadow -Wno-unused-but-set-variable -Wno-switch -Wno-keyword-compat -Wno-c++14-attribute-extensions)
 endif()
 
 # Add mingw64 C++ standard library includes to targets that need C++20
@@ -258,67 +258,9 @@ find_package(FFmpeg REQUIRED)
 set(nlohmann_json_DIR /c/msys64/ucrt64/lib/cmake/nlohmann_json CACHE PATH "nlohmann_json cmake dir")
 find_package(nlohmann_json REQUIRED)
 
-# OpenSSL - manually find and create targets on Windows to avoid FindOpenSSL bugs
-if(WIN32)
-    # Manually find OpenSSL components (use Unix-style paths to avoid CMake path issues with drive letters)
-    find_path(OPENSSL_INCLUDE_DIR
-        NAMES openssl/ssl.h
-        PATHS
-            /c/msys64/ucrt64/include
-    )
-
-    find_library(OPENSSL_CRYPTO_LIBRARY
-        NAMES crypto libcrypto
-        PATHS
-            /c/msys64/ucrt64/lib
-    )
-
-    find_library(OPENSSL_SSL_LIBRARY
-        NAMES ssl libssl
-        PATHS
-            /c/msys64/ucrt64/lib
-    )
-
-    if(OPENSSL_INCLUDE_DIR AND OPENSSL_CRYPTO_LIBRARY AND OPENSSL_SSL_LIBRARY)
-        # On Windows with MSYS2/clang, convert ALL paths to Unix-style (/c/...)
-        # since clang in MSYS2 expects Unix-style paths
-        string(REPLACE "\\\\" "/" OPENSSL_INCLUDE_DIR "${OPENSSL_INCLUDE_DIR}")
-        string(REPLACE "\\\\" "/" OPENSSL_CRYPTO_LIBRARY "${OPENSSL_CRYPTO_LIBRARY}")
-        string(REPLACE "\\\\" "/" OPENSSL_SSL_LIBRARY "${OPENSSL_SSL_LIBRARY}")
-        string(REPLACE "\\" "/" OPENSSL_INCLUDE_DIR "${OPENSSL_INCLUDE_DIR}")
-        string(REPLACE "\\" "/" OPENSSL_CRYPTO_LIBRARY "${OPENSSL_CRYPTO_LIBRARY}")
-        string(REPLACE "\\" "/" OPENSSL_SSL_LIBRARY "${OPENSSL_SSL_LIBRARY}")
-        # Convert all paths to Unix-style for include directories and libraries (C:/ -> /c/)
-        string(REGEX REPLACE "^([A-Za-z]):/(.*)" "/${CMAKE_MATCH_1}/${CMAKE_MATCH_2}" OPENSSL_INCLUDE_DIR "${OPENSSL_INCLUDE_DIR}")
-        string(REGEX REPLACE "^([A-Za-z]):\\\\(.*)" "/${CMAKE_MATCH_1}/${CMAKE_MATCH_2}" OPENSSL_INCLUDE_DIR "${OPENSSL_INCLUDE_DIR}")
-        string(REGEX REPLACE "^([A-Za-z]):/(.*)" "/${CMAKE_MATCH_1}/${CMAKE_MATCH_2}" OPENSSL_CRYPTO_LIBRARY "${OPENSSL_CRYPTO_LIBRARY}")
-        string(REGEX REPLACE "^([A-Za-z]):\\\\(.*)" "/${CMAKE_MATCH_1}/${CMAKE_MATCH_2}" OPENSSL_CRYPTO_LIBRARY "${OPENSSL_CRYPTO_LIBRARY}")
-        string(REGEX REPLACE "^([A-Za-z]):/(.*)" "/${CMAKE_MATCH_1}/${CMAKE_MATCH_2}" OPENSSL_SSL_LIBRARY "${OPENSSL_SSL_LIBRARY}")
-        string(REGEX REPLACE "^([A-Za-z]):\\\\(.*)" "/${CMAKE_MATCH_1}/${CMAKE_MATCH_2}" OPENSSL_SSL_LIBRARY "${OPENSSL_SSL_LIBRARY}")
-
-        # Create OpenSSL targets
-        if(NOT TARGET OpenSSL::SSL)
-            add_library(OpenSSL::SSL INTERFACE IMPORTED)
-            set_target_properties(OpenSSL::SSL PROPERTIES
-                INTERFACE_INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
-                INTERFACE_LINK_LIBRARIES "${OPENSSL_SSL_LIBRARY};${OPENSSL_CRYPTO_LIBRARY}"
-            )
-        endif()
-        if(NOT TARGET OpenSSL::Crypto)
-            add_library(OpenSSL::Crypto INTERFACE IMPORTED)
-            set_target_properties(OpenSSL::Crypto PROPERTIES
-                INTERFACE_INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
-                INTERFACE_LINK_LIBRARIES "${OPENSSL_CRYPTO_LIBRARY}"
-            )
-        endif()
-        message(STATUS "Found OpenSSL: ${OPENSSL_INCLUDE_DIR}")
-    else()
-        message(FATAL_ERROR "Could not find OpenSSL components")
-    endif()
-else()
-    # Linux: use system package
-    find_package(OpenSSL REQUIRED)
-endif()
+# OpenSSL - use find_package which works with MSYS2 OpenSSL config
+find_package(OpenSSL REQUIRED)
+message(STATUS "Found OpenSSL: ${OPENSSL_INCLUDE_DIR}")
 
 # Add Windows system libraries for missing symbols
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")

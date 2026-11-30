@@ -4,18 +4,18 @@
 include(FindPackageHandleStandardArgs)
 
 # Check for Vulkan in MSYS2 ucrt64 (common on Windows with mingw64)
-if(EXISTS "/c/msys64/ucrt64/include/vulkan/vulkan.h")
-  set(VULKAN_INCLUDE_DIRS "/c/msys64/ucrt64/include" CACHE PATH "Vulkan include dirs")
+if(EXISTS "C:/msys64/ucrt64/include/vulkan/vulkan.h")
+  set(VULKAN_INCLUDE_DIRS "C:/msys64/ucrt64/include" CACHE PATH "Vulkan include dirs")
   set(Vulkan_INCLUDE_DIRS ${VULKAN_INCLUDE_DIRS} CACHE PATH "Vulkan include dirs" FORCE)
 
-  set(Vulkan_LIBRARY_DIRS "/c/msys64/ucrt64/lib" CACHE PATH "Vulkan library dirs")
+  set(Vulkan_LIBRARY_DIRS "C:/msys64/ucrt64/lib" CACHE PATH "Vulkan library dirs")
   set(Vulkan_LIBRARY_DIRS ${Vulkan_LIBRARY_DIRS} CACHE PATH "Vulkan library dirs" FORCE)
 
-  set(Vulkan_LIBRARY "/c/msys64/ucrt64/lib/libvulkan-1.dll.a" CACHE FILEPATH "Vulkan library" FORCE)
-  set(Vulkan_LIBRARIES "/c/msys64/ucrt64/lib/libvulkan-1.dll.a" CACHE FILEPATH "Vulkan libraries" FORCE)
+  set(Vulkan_LIBRARY "C:/msys64/ucrt64/lib/libvulkan-1.dll.a" CACHE FILEPATH "Vulkan library" FORCE)
+  set(Vulkan_LIBRARIES "C:/msys64/ucrt64/lib/libvulkan-1.dll.a" CACHE FILEPATH "Vulkan libraries" FORCE)
   set(Vulkan_LIBRARIES ${Vulkan_LIBRARIES} CACHE FILEPATH "Vulkan libraries" FORCE)
 
-  set(Vulkan_LIBRARY_DIRS "/c/msys64/ucrt64/lib" CACHE PATH "Vulkan library dirs" FORCE)
+  set(Vulkan_LIBRARY_DIRS "C:/msys64/ucrt64/lib" CACHE PATH "Vulkan library dirs" FORCE)
   set(Vulkan_LIBRARY_DIRS ${Vulkan_LIBRARY_DIRS} CACHE PATH "Vulkan library dirs" FORCE)
 
 # Fallback to VULKAN_SDK environment variable (Windows Vulkan SDK)
