@@ -1,0 +1,25 @@
+# KRTDLRecomp Generator - Build Dependencies
+# Pinned versions for reproducible builds
+
+# Core dependencies
+capstone==5.0.9
+unicorn==2.1.4
+python-lz4==4.4.5
+pyyaml==6.0.2
+nlohmann-json==3.11.3  # Python wrapper, or use system package
+
+# Build tools
+pyinstaller==6.22.3
+setuptools==75.8.0
+wheel==0.45.1
+
+# Development dependencies
+pytest==8.3.4
+pytest-cov==6.0.0
+black==24.10.0
+ruff==0.8.0
+mypy==1.14.0
+
+# Type stubs
+types-PyYAML==6.0.12.12
+types-setuptools==75.6.0.2

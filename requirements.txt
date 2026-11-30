@@ -1,0 +1,7 @@
+# KRTDLRecomp Generator - Runtime Dependencies
+# Minimal dependencies for generator execution (bundled by PyInstaller)
+
+capstone==5.0.9
+unicorn==2.1.4
+python-lz4==4.4.5
+pyyaml==6.0.2

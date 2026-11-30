@@ -1,0 +1,7 @@
+/d/Claude Stuff/KirbyRecomp/vendor/lz4/CMakeFiles/lz4.dir
+/d/Claude Stuff/KirbyRecomp/vendor/lz4/CMakeFiles/edit_cache.dir
+/d/Claude Stuff/KirbyRecomp/vendor/lz4/CMakeFiles/rebuild_cache.dir
+/d/Claude Stuff/KirbyRecomp/vendor/lz4/CMakeFiles/list_install_components.dir
+/d/Claude Stuff/KirbyRecomp/vendor/lz4/CMakeFiles/install.dir
+/d/Claude Stuff/KirbyRecomp/vendor/lz4/CMakeFiles/install/local.dir
+/d/Claude Stuff/KirbyRecomp/vendor/lz4/CMakeFiles/install/strip.dir

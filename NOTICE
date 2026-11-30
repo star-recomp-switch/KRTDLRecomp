@@ -1,0 +1,83 @@
+KRTDLRecomp - Kirby's Return to Dream Land Deluxe Static Recompilation
+======================================================================
+
+This project includes code derived from or inspired by the following open-source projects:
+
+1. LASRecomp (https://github.com/peiikai/LASRecomp)
+   - Copyright (c) 2022-2026 peiikai and contributors
+   - Licensed under MIT License
+   - Used as vendored runtime dependency (vendor/lasrecomp/)
+
+2. Super Kirby Clash Recomp (https://github.com/xtamqispeak/KirbyRecomp)
+   - Copyright (c) 2024-2026 xtamqispeak
+   - Licensed under MIT License
+   - Base fork for this project's structure and toolchain
+
+3. SwitchRecomp (https://github.com/kaiyao7/SwitchRecomp)
+   - Copyright (c) 2023-2026 kaiyao7 and contributors
+   - Licensed under GPL-3.0
+   - Used as build-time submodule for IR, codegen, and numeric.h
+
+4. Ryujinx (https://github.com/Ryujinx/Ryujinx)
+   - Copyright (c) 2018-2026 Ryujinx contributors
+   - Licensed under MIT License
+   - Shader translator reference (nxnative)
+
+5. envytools (https://github.com/envytools/envytools)
+   - Copyright (c) 2013-2026 envytools contributors
+   - Licensed under MIT License
+   - Maxwell GPU ISA documentation
+
+6. SDL3 (https://github.com/libsdl-org/SDL)
+   - Copyright (c) 1997-2026 Sam Lantinga and contributors
+   - Licensed under zlib License
+
+7. FFmpeg (https://ffmpeg.org/)
+   - Copyright (c) 2000-2026 FFmpeg contributors
+   - Licensed under LGPL-2.1+
+
+8. Dear ImGui (https://github.com/ocornut/imgui)
+   - Copyright (c) 2014-2026 Omar Cornut and contributors
+   - Licensed under MIT License
+
+9. Vulkan Memory Allocator (https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator)
+   - Copyright (c) 2017-2026 AMD
+   - Licensed under MIT License
+
+10. FSR 1 (https://github.com/GPUOpen-Effects/FidelityFX-FSR)
+    - Copyright (c) 2021-2026 AMD
+    - Licensed under MIT License
+
+11. SMAA (https://github.com/iryoku/smaa)
+    - Copyright (c) 2011-2026 Jorge Jimenez et al.
+    - Licensed under MIT License
+
+12. libopus (https://opus-codec.org/)
+    - Copyright (c) 2001-2026 Xiph.Org Foundation
+    - Licensed under BSD-3-Clause
+
+13. zstd (https://github.com/facebook/zstd)
+    - Copyright (c) 2016-2026 Facebook, Inc.
+    - Licensed under BSD-3-Clause
+
+14. Capstone (https://www.capstone-engine.org/)
+    - Copyright (c) 2013-2026 Nguyen Anh Quynh
+    - Licensed under BSD-3-Clause
+
+15. nlohmann/json (https://github.com/nlohmann/json)
+    - Copyright (c) 2013-2026 Niels Lohmann
+    - Licensed under MIT License
+
+16. Unicorn Engine (https://www.unicorn-engine.org/)
+    - Copyright (c) 2015-2026 Nguyen Anh Quynh
+    - Licensed under GPL-2.0 (build-time only)
+
+17. Zig (https://ziglang.org/)
+    - Copyright (c) 2016-2026 Andrew Kelley and contributors
+    - Licensed under MIT License (LLVM/Clang/LLD: Apache-2.0 with LLVM exceptions)
+
+---
+
+Kirby®, Kirby's Return to Dream Land Deluxe®, Nintendo Switch® are registered trademarks of Nintendo.
+This project is not affiliated with, endorsed by, or sponsored by Nintendo.
+All game content remains the property of Nintendo and HAL Laboratory.
