@@ -78,7 +78,7 @@ jobs:
             clang \
             cmake \
             ninja-build \
-            libsdl3-dev \
+            libsdl2-dev \
             libvulkan-dev \
             libopus-dev \
             libavcodec-dev \
