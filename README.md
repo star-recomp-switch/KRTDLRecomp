@@ -11,7 +11,7 @@ Static recompilation pipeline for **Kirby's Return to Dream Land Deluxe** (Ninte
 
 ## 🎉 **NEW in v0.2.0: Complete Windows Distribution!**
 
-**No more compiling runtime libraries!** Download the complete distribution package and start generating code immediately.
+**Please refer to Prerequisites below before downloading**
 
 ### 📦 Download: [KRTDLRecomp v0.2.0 - Complete Windows Distribution](https://github.com/star-recomp-switch/KRTDLRecomp/releases/tag/v0.2.0)
 
@@ -167,7 +167,7 @@ ninja -C build
 
 **Windows (MSYS2 UCRT64):**
 ```bash
-# Run in MSYS2 UCRT64 terminal (NOT regular cmd/PowerShell)
+# Run in MSYS2 UCRT64 terminal (download at: https://msys2.org) (NOT regular cmd/PowerShell)
 pacman -S --needed \
   mingw-w64-ucrt-x86_64-clang \
   mingw-w64-ucrt-x86_64-cmake \
