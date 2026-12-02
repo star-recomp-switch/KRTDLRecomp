@@ -167,36 +167,43 @@ ninja -C build
 
 **Windows (MSYS2 UCRT64):**
 ```bash
-pacman -S mingw-w64-ucrt-x86_64-clang \
-          mingw-w64-ucrt-x86_64-cmake \
-          mingw-w64-ucrt-x86_64-ninja \
-          mingw-w64-ucrt-x86_64-SDL2 \
-          mingw-w64-ucrt-x86_64-vulkan-headers \
-          mingw-w64-ucrt-x86_64-vulkan-loader \
-          mingw-w64-ucrt-x86_64-vulkan-memory-allocator \
-          mingw-w64-ucrt-x86_64-opus \
-          mingw-w64-ucrt-x86_64-ffmpeg \
-          mingw-w64-ucrt-x86_64-zstd \
-          mingw-w64-ucrt-x86_64-capstone \
-          mingw-w64-ucrt-x86_64-nlohmann-json \
-          mingw-w64-ucrt-x86_64-openssl \
-          mingw-w64-ucrt-x86_64-lz4 \
-          git python3 unzip
+# Run in MSYS2 UCRT64 terminal (NOT regular cmd/PowerShell)
+pacman -S --needed \
+  mingw-w64-ucrt-x86_64-clang \
+  mingw-w64-ucrt-x86_64-cmake \
+  mingw-w64-ucrt-x86_64-ninja \
+  mingw-w64-ucrt-x86_64-SDL2 \
+  mingw-w64-ucrt-x86_64-vulkan-headers \
+  mingw-w64-ucrt-x86_64-vulkan-loader \
+  mingw-w64-ucrt-x86_64-vulkan-memory-allocator \
+  mingw-w64-ucrt-x86_64-opus \
+  mingw-w64-ucrt-x86_64-ffmpeg \
+  mingw-w64-ucrt-x86_64-zstd \
+  mingw-w64-ucrt-x86_64-capstone \
+  mingw-w64-ucrt-x86_64-nlohmann-json \
+  mingw-w64-ucrt-x86_64-openssl \
+  mingw-w64-ucrt-x86_64-lz4 \
+  git python3 unzip
 ```
 
 **Linux (Ubuntu/Debian):**
 ```bash
-sudo apt-get update
-sudo apt-get install -y \
-    build-essential cmake ninja-build clang \
-    libsdl3-dev libvulkan-dev \
-    libopus-dev \
-    libavcodec-dev libavformat-dev libavfilter-dev libavutil-dev \
-    libswresample-dev libswscale-dev \
-    libzstd-dev libcapstone-dev nlohmann-json3-dev \
-    libssl-dev liblz4-dev \
-    git python3
+sudo apt-get update && sudo apt-get install -y \
+  build-essential cmake ninja-build clang \
+  libsdl3-dev libvulkan-dev \
+  libopus-dev \
+  libavcodec-dev libavformat-dev libavfilter-dev libavutil-dev \
+  libswresample-dev libswscale-dev \
+  libzstd-dev libcapstone-dev nlohmann-json3-dev \
+  libssl-dev liblz4-dev \
+  git python3 pkg-config
 ```
+
+### Runtime Requirements (for running the compiled game)
+- **Windows**: Windows 10/11 x64, Vulkan 1.3+ GPU, AVX2/FMA CPU, 8GB+ RAM
+- **Linux**: Modern distro, Vulkan 1.3+ GPU, AVX2/FMA CPU, 8GB+ RAM
+- **GPU**: NVIDIA 470+, AMD 21.5+, Intel Arc drivers
+- **CPU**: Intel Haswell (2013+), AMD Zen (2017+) or newer
 
 ## Usage
 
