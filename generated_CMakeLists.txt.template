@@ -58,7 +58,7 @@ find_library(KRTDL_CODEGEN_LIB krdtl_codegen
 )
 
 # System dependencies
-find_package(SDL3 REQUIRED)
+find_package(SDL2 REQUIRED)
 find_package(Vulkan REQUIRED)
 find_package(VMA REQUIRED)
 find_package(Zstd REQUIRED)
@@ -88,7 +88,7 @@ target_link_libraries(krdtl_game PRIVATE
     ${KRTDL_KFL_LIB}
     ${KRTDL_NSO_LIB}
     ${KRTDL_CODEGEN_LIB}
-    SDL3::SDL3
+    SDL2::SDL2
     Vulkan::Vulkan
     VMA::VMA
     Zstd::Zstd
