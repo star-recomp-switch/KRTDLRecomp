@@ -213,14 +213,9 @@ if(TARGET Capstone::Capstone AND NOT TARGET capstone::capstone)
     add_library(capstone::capstone ALIAS Capstone::Capstone)
 endif()
 
-# Use SDL2 on Windows (SDL3 not yet in MSYS2 UCRT64), SDL3 on Linux
-if(WIN32)
-    find_package(SDL2 REQUIRED)
-    set(SDL_LIBRARY SDL2::SDL2)
-else()
-    find_package(SDL3 REQUIRED)
-    set(SDL_LIBRARY SDL3::SDL3)
-endif()
+# Use SDL2 on all platforms (SDL3 not yet in MSYS2 UCRT64, and Linux CI uses SDL2)
+find_package(SDL2 REQUIRED)
+set(SDL_LIBRARY SDL2::SDL2)
 
 # Use wrapper for Vulkan (mingw64 provides Vulkan::Loader, we need Vulkan::Vulkan)
 # Use module name (without .cmake) since cmake/ is in CMAKE_MODULE_PATH
