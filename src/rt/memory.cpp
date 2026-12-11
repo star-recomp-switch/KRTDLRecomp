@@ -57,7 +57,11 @@ bool sr_memory_create_flat(SrMemory* mem, u64 size) {
 // Destroy a flat memory region
 void sr_memory_destroy_flat(SrMemory* mem) {
     if (mem && mem->base) {
+#if defined(_WIN32)
+        _aligned_free(mem->base);
+#else
         std::free(mem->base);
+#endif
         mem->base = nullptr;
         mem->size = 0;
         mem->read = nullptr;

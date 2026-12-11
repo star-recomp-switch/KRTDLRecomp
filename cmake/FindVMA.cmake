@@ -10,7 +10,8 @@ find_path(VMA_INCLUDE_DIR
     ${CMAKE_SOURCE_DIR}/vendor/vma/include
     ${CMAKE_SOURCE_DIR}/vendor/vma
     ${CMAKE_SOURCE_DIR}/../vma/include
-    ${CMAKE_SOURCE_DIR}/../vma/include
+    ${KRTDL_RUNTIME_DIR}/vendor/vma/include
+    ${KRTDL_RUNTIME_DIR}/vendor/vma
     ${VMA_ROOT}/include
     ${VMA_DIR}/include
     /usr/include

@@ -179,9 +179,11 @@ public:
 class FsService : public IService {
 public:
     FsService() {
-        // Default paths - can be configured
-        exefs_path_ = "D:/Claude Stuff/KRTDLRecomp/ExeFS";
-        romfs_path_ = "D:/Claude Stuff/KRTDLRecomp/RomFS";
+        // Default paths - can be configured via environment variables
+        const char* exefs_env = std::getenv("KRTDL_EXEFS_PATH");
+        const char* romfs_env = std::getenv("KRTDL_ROMFS_PATH");
+        exefs_path_ = exefs_env ? exefs_env : "";
+        romfs_path_ = romfs_env ? romfs_env : "";
     }
 
     void set_paths(const std::string& exefs, const std::string& romfs) {
@@ -274,8 +276,8 @@ private:
     };
 
     mutable std::mutex mutex_;
-    std::string exefs_path_ = "D:/Claude Stuff/KRTDLRecomp/ExeFS";
-    std::string romfs_path_ = "D:/Claude Stuff/KRTDLRecomp/RomFS";
+    std::string exefs_path_;
+    std::string romfs_path_;
     uint64_t next_handle_id_ = 1;
     std::unordered_map<uint64_t, std::unique_ptr<FileHandle>> file_handles_;
     std::unordered_map<uint64_t, std::unique_ptr<DirectoryHandle>> dir_handles_;
@@ -2963,8 +2965,12 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
 
         if (!initialized_) {
-            // Initialize with default save directory
-            std::string save_dir = "D:/Claude Stuff/KRTDLRecomp/Saves";
+            // Initialize with default save directory from environment
+            const char* save_env = std::getenv("KRTDL_SAVE_PATH");
+            std::string save_dir = save_env ? save_env : "";
+            if (save_dir.empty()) {
+                return Result::InvalidState; // Require explicit save path
+            }
             if (!save_manager_.initialize(save_dir)) {
                 return Result::InvalidState;
             }
