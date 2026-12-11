@@ -304,15 +304,35 @@ bool DecodeBCond(u32 word, u64 guest_addr, ConstantCache& cache, BasicBlock* bb)
     return true;
 }
 
-bool DecodeCbz(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* bb) {
+bool DecodeCbz(u32 word, u64 guest_addr, ConstantCache& cache, BasicBlock* bb) {
+    // CBZ: CBZ <Rt>, <label>
+    // Encoding: 0b001101 (bits 31-26 = 0x34), rt[4:0], imm19[23:5]
+    // Target = PC + sign_extend(imm19 << 2)
     u32 rt = ExtractBits(word, 4, 0);
-    bb->Append(cache.builder->CreateCondBranch(cache.Reg(rt), nullptr, nullptr));
+    u32 imm19 = ExtractBits(word, 23, 5);
+    s64 offset = static_cast<s64>(SignExtend(static_cast<u64>(imm19) << 2, 21));
+    u64 target = static_cast<u64>(static_cast<s64>(guest_addr) + offset);
+    // Condition code 0 = EQ (CBZ branches when zero)
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::CondBranch, Type::Void(),
+        {cache.Imm(0u),  // EQ condition
+         cache.builder->CreateConstant(target, Type::U64())}));
     return true;
 }
 
-bool DecodeCbnz(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* bb) {
+bool DecodeCbnz(u32 word, u64 guest_addr, ConstantCache& cache, BasicBlock* bb) {
+    // CBNZ: CBNZ <Rt>, <label>
+    // Encoding: 0b001101 (bits 31-26 = 0x35), rt[4:0], imm19[23:5]
+    // Target = PC + sign_extend(imm19 << 2)
     u32 rt = ExtractBits(word, 4, 0);
-    bb->Append(cache.builder->CreateCondBranch(cache.Reg(rt), nullptr, nullptr));
+    u32 imm19 = ExtractBits(word, 23, 5);
+    s64 offset = static_cast<s64>(SignExtend(static_cast<u64>(imm19) << 2, 21));
+    u64 target = static_cast<u64>(static_cast<s64>(guest_addr) + offset);
+    // Condition code 1 = NE (CBNZ branches when non-zero)
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::CondBranch, Type::Void(),
+        {cache.Imm(1u),  // NE condition
+         cache.builder->CreateConstant(target, Type::U64())}));
     return true;
 }
 
