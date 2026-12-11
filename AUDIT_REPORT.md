@@ -194,7 +194,7 @@ None found.
 1. **Audio completely missing** — No audren/audout/hwopus services will break games requiring audio
 2. **Incomplete NVN command coverage** — Many Maxwell commands not translated; games may crash or render incorrectly
 3. **AArch64 decoder gaps** — Unsupported instructions will produce `Invalid` IR, breaking recompilation
-4. **SwitchRecomp codegen bug** — Undeclared goto labels (`bb_1`, etc.) prevent large module compilation; requires fixing SwitchRecomp codegen
+4. ~~SwitchRecomp codegen bug~~ ✅ **FIXED** — CBZ/CBNZ decoder now emits resolved `CondBranch` with target addresses; `bb_1` undeclared label bug fixed in SwitchRecomp
 5. **No CI for Linux** — Linux build not verified in CI; may have bitrot
 6. **GPL compliance** — Need to verify SwitchRecomp GPL-3.0 components don't taint MIT-licensed code
 
@@ -210,12 +210,13 @@ None found.
 | `cmake/FindVMA.cmake` | ✅ Fixed: Removed duplicate search paths |
 | `include/krdtl/runtime.h` | ✅ Major: Added vector register support (V0-V31), NZCV alias, FPSR/FPCR, GuestContext alias, vector helper declarations (sr_v_get_s, sr_v_set_s, sr_v_get_d, sr_v_set_d, sr_v_get_lane_s, sr_v_set_lane_s, sr_v_get_lane_d, sr_v_set_lane_d, sr_v_load16, sr_v_store16), math function support via `<cmath>` |
 | `src/rt/runtime.cpp` | ✅ Major: Implemented vector helper functions (sr_v_get_s, sr_v_set_s, sr_v_get_d, sr_v_set_d, sr_v_get_lane_s, sr_v_set_lane_s, sr_v_get_lane_d, sr_v_set_lane_d, sr_v_load16, sr_v_store16) + C-compatible wrapper functions (sr_cpu_init, sr_memory_init, sr_cpu_reset, sr_cpu_execute, sr_rt_dispatch_thread_svc, sr_thread_set_cpu_state, sr_thread_get_cpu_state, sr_ldr64, sr_str64, sr_rt_call, sr_rt_handle_svc, sr_rt_guest_to_host, sr_rt_register_function) |
-| `src/translator/decoder/aarch64_decoder.cpp` | ✅ Fixed: SwitchRecomp CBZ/CBNZ decoder now emits resolved `CondBranch` with target guest address (fixes `bb_1` undeclared label bug) |
+| `vendor/switchrecomp/src/translator/translator.cpp` | ✅ **Fixed: SwitchRecomp CBZ/CBNZ decoder now emits resolved `CondBranch` with target guest address (fixes `bb_1` undeclared label bug)** |
+| `src/translator/decoder/aarch64_decoder.cpp` | ✅ Fixed: KRTDLRecomp copy of SwitchRecomp CBZ/CBNZ decoder fix |
 | `src/gen/generator.cpp` | ✅ Fixed: WriteMainEntryPoint now generates proper C-compatible code using `GuestContext`/`SrMemory` types and `sr_cpu_init` |
 | `src/hle/service.cpp` | ✅ Fixed: Hardcoded paths replaced with environment variables |
 | `cmake/FindVMA.cmake` | ✅ Fixed: Removed duplicate search paths |
 | `src/rt/memory.cpp` | ✅ Fixed: `_aligned_free` on Windows |
-| `generated_CMakeLists.txt.template` | ✅ Fixed: Added `KRTDL_STATIC_LIB` definition, link order fix (dependencies before dependents), `--start-group`/`--end-group` for static linking, `stdc++` link for C++ standard library |
+| `generated_CMakeLists.txt.template` | ✅ Fixed: Added `KRTDL_STATIC_LIB` definition, link order fix (dependencies before dependents), `--start-group`/`--end-group` for static linking, `stdc++` link for C++ standard library, recursive source glob |
 
 ---
 
