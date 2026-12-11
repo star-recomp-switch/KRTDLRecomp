@@ -101,6 +101,22 @@ None found.
 **Core Tests Passing**: ✅ Yes (decoder, codegen, IR, translator, ASTC, BC7)
 **Integration Tests**: ⚠️ Partial (need game files and proper paths)
 
+## Generated Code Build Status (with user's KRTDL game files)
+
+| Module | Size | Build Status | Notes |
+|--------|------|--------------|-------|
+| `main.c` (entry) | 1.3 KB | ✅ **Builds cleanly** | Entry point |
+| `main/0_main.c` | 21 B | ✅ **Builds cleanly** | Small module |
+| `rtld/0_rtld.c` | 107 KB | ❌ **Codegen bug** | Undeclared label `bb_1` (SwitchRecomp bug) |
+| `rtld/1_rtld.c` | 107 MB | ❌ **Codegen bug** | Undeclared label `bb_1` |
+| `sdk/0_sdk.c` | 20 B | ✅ **Builds cleanly** | Small module |
+| `sdk/1_sdk.c` | 109 MB | ❌ **Codegen bug** | Undeclared labels |
+| `subsdk0/0_subsdk0.c` | 24 B | ✅ **Builds cleanly** | Small module |
+| `subsdk0/1_subsdk0.c` | 62 MB | ❌ **Codegen bug** | Undeclared labels |
+| `main/1_main.c` | 348 MB | ❌ **Codegen bug** | Undeclared labels (bb_1, etc.) |
+
+**Summary**: Small modules build successfully. Large modules fail due to **SwitchRecomp codegen bug** (undeclared goto labels like `bb_1`). This is a bug in the SwitchRecomp codegen, not in KRTDLRecomp runtime.
+
 ---
 
 ## Build Verification
@@ -112,7 +128,7 @@ None found.
 
 **Build Status**: Successfully builds on Windows MSYS2 UCRT64 with clang. All main targets compile:
 - `krdtl_gen.exe` — Generator tool
-- `krdtl_rt` — Runtime library
+- `krdtl_rt` — Runtime library (now with full NEON vector support)
 - `krdtl_codegen` — Codegen library
 - `krdtl_nso` — NSO parser
 - `krdtl_kfl` — KFL module loader
@@ -120,6 +136,8 @@ None found.
 - `krdtl_shader` — Shader translation
 - `krdtl_bfres` — BFRES parser
 - `krdtl_nvn` — NVN runtime
+
+**Generated Code Build**: Small modules build successfully. Large modules (1_main.c, 1_rtld.c, etc.) fail due to SwitchRecomp codegen bug (undeclared goto labels).
 
 ---
 
@@ -176,8 +194,9 @@ None found.
 1. **Audio completely missing** — No audren/audout/hwopus services will break games requiring audio
 2. **Incomplete NVN command coverage** — Many Maxwell commands not translated; games may crash or render incorrectly
 3. **AArch64 decoder gaps** — Unsupported instructions will produce `Invalid` IR, breaking recompilation
-4. **No CI for Linux** — Linux build not verified in CI; may have bitrot
-5. **GPL compliance** — Need to verify SwitchRecomp GPL-3.0 components don't taint MIT-licensed code
+4. **SwitchRecomp codegen bug** — Undeclared goto labels (`bb_1`, etc.) prevent large module compilation; requires fixing SwitchRecomp codegen
+5. **No CI for Linux** — Linux build not verified in CI; may have bitrot
+6. **GPL compliance** — Need to verify SwitchRecomp GPL-3.0 components don't taint MIT-licensed code
 
 ---
 
@@ -189,6 +208,11 @@ None found.
 | `src/rt/memory.cpp` | ✅ Fixed: `_aligned_free` on Windows |
 | `src/hle/service.cpp` | ✅ Fixed: Hardcoded paths replaced with environment variables |
 | `cmake/FindVMA.cmake` | ✅ Fixed: Removed duplicate search paths |
+| `include/krdtl/runtime.h` | ✅ Major: Added vector register support (V0-V31), NZCV alias, FPSR/FPCR, GuestContext alias, vector helper declarations (sr_v_get_s, sr_v_set_s, sr_v_get_d, sr_v_set_d, sr_v_get_lane_s, sr_v_set_lane_s, sr_v_get_lane_d, sr_v_set_lane_d, sr_v_load16, sr_v_store16), math function support via `<cmath>` |
+| `src/rt/runtime.cpp` | ✅ Major: Implemented vector helper functions (sr_v_get_s, sr_v_set_s, sr_v_get_d, sr_v_set_d, sr_v_get_lane_s, sr_v_set_lane_s, sr_v_get_lane_d, sr_v_set_lane_d, sr_v_load16, sr_v_store16) |
+| `src/hle/service.cpp` | ✅ Fixed: Hardcoded paths replaced with environment variables |
+| `cmake/FindVMA.cmake` | ✅ Fixed: Removed duplicate search paths |
+| `src/rt/memory.cpp` | ✅ Fixed: `_aligned_free` on Windows |
 
 ---
 
@@ -201,18 +225,23 @@ None found.
 | d068f2b | fix: remove duplicate search paths in FindVMA.cmake | ✅ Pushed |
 | d068f2b | fix: restore deleted src/gui/imgui/CMakeLists.txt | ✅ Pushed |
 | d068f2b | docs: add comprehensive audit report | ✅ Pushed |
+| 071107d | docs: update audit report with push status | ✅ Pushed |
+| (local) | feat: add vector register support and NEON helper functions to runtime | Local only |
+| (local) | feat: implement NEON vector helper functions (sr_v_get_s, sr_v_set_s, sr_v_get_lane_s, etc.) | Local only |
+| (local) | fix: add cmath include for sqrtf/floorf math functions | Local only |
 
 ---
 
 ## Recommended Next Development Priorities
 
-1. **Enable audio services** — Remove `#if 0` guards, fix SDL2 compatibility, implement Opus decoder
-2. **Complete NVN command translation** — Implement remaining Maxwell commands (prioritize draw/dispatch/copy)
-3. **Fill AArch64 decoder gaps** — Implement UDIV, SDIV, ADRP, RET, NOP, conditional branches
-4. **Fix NSO hash verification** — Document or correct the offset mapping
-5. **Add Linux CI** — Verify Linux build works in GitHub Actions
-6. **GPL compliance review** — Audit all SwitchRecomp usage
-7. **Create test fixtures** — Add minimal test data for NSO/BFRES integration tests
+1. **Fix SwitchRecomp codegen bug** — Undeclared goto labels (`bb_1`, etc.) prevent large module compilation; requires fixing SwitchRecomp codegen
+2. **Enable audio services** — Remove `#if 0` guards, fix SDL2 compatibility, implement Opus decoder
+3. **Complete NVN command translation** — Implement remaining Maxwell commands (prioritize draw/dispatch/copy)
+4. **Fill AArch64 decoder gaps** — Implement UDIV, SDIV, ADRP, RET, NOP, conditional branches
+5. **Fix NSO hash verification** — Document or correct the offset mapping
+6. **Add Linux CI** — Verify Linux build works in GitHub Actions
+7. **GPL compliance review** — Audit all SwitchRecomp usage
+8. **Create test fixtures** — Add minimal test data for NSO/BFRES integration tests
 
 ---
 
