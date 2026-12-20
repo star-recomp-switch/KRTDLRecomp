@@ -158,7 +158,7 @@ bool BuildProgram(const std::vector<uint32_t>& words,
 std::string RunProgram(const std::string& tag) {
     const std::string out_exe = "e2e_simd" + tag + "_output.exe";
 #ifdef _WIN32
-    return RunCapture("\"" + out_exe + "\"");
+    return RunCapture(".\\" + out_exe);
 #else
     return RunCapture("\"./" + out_exe + "\"");
 #endif

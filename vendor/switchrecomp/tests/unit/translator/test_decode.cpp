@@ -195,13 +195,14 @@ TEST(Translate, BranchConditional) {
 TEST(Translate, CompareBranchZero) {
     sr::common::u8 code[4];
     WordToBytes(0x34000000u, code); // CBZ x0, #0
-    ExpectOneInstr(code, Opcode::CondBranch, 1u);
+    // Emits {U32 cond, U64 target} like B.cond.
+    ExpectOneInstr(code, Opcode::CondBranch, 2u);
 }
 
 TEST(Translate, CompareBranchNonZero) {
     sr::common::u8 code[4];
     WordToBytes(0x35000000u, code); // CBNZ x0, #0
-    ExpectOneInstr(code, Opcode::CondBranch, 1u);
+    ExpectOneInstr(code, Opcode::CondBranch, 2u);
 }
 
 TEST(Translate, Ret) {

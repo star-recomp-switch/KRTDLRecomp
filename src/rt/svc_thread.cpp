@@ -30,6 +30,17 @@ struct ThreadState {
     std::condition_variable cv;
     bool completed = false;
     u64 exit_value = 0;
+
+    ~ThreadState() {
+        if (thread.joinable()) {
+            thread.join();
+        }
+        delete cpu_state;
+    }
+
+    ThreadState() = default;
+    ThreadState(const ThreadState&) = delete;
+    ThreadState& operator=(const ThreadState&) = delete;
 };
 
 // Global thread registry

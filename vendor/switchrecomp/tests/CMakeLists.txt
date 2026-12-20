@@ -61,7 +61,7 @@ target_include_directories(sr_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
 # Let golden tests locate fixtures regardless of the working directory.
 target_compile_definitions(sr_tests PRIVATE
-    SR_TEST_FIXTURES_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures"
+    SR_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
     SR_INCLUDE_DIR="${SR_INCLUDE_DIR}"
 )
 

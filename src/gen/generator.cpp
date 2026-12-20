@@ -873,29 +873,18 @@ bool Generator::WriteMainEntryPoint() {
     out << "#include <stdint.h>\n";
     out << "#include <stdio.h>\n\n";
 
-    out << "#ifdef __cplusplus\n";
-    out << "#include \"krdtl/runtime.h\"\n";
-    out << "using kr::SrCpuState;\n";
-    out << "using kr::SrMemory;\n";
-    out << "#else\n";
-    out << "#include \"krdtl/runtime.h\"\n";
-    out << "#endif\n\n";
+    out << "#include \"krdtl/runtime.h\"\n\n";
 
-    out << "#ifdef __cplusplus\n";
-    out << "extern \"C\" {\n";
-    out << "#endif\n";
-    out << "void* sr_rt_guest_to_host(kr::SrCpuState* ctx, uint64_t addr, uint64_t size, int write);\n";
-    out << "void  sr_rt_call(kr::SrCpuState* ctx, uint64_t target);\n";
-    out << "void  sr_rt_handle_svc(kr::SrCpuState* ctx, uint32_t svc_id);\n";
-    out << "uint64_t sr_ldr64(kr::SrCpuState* ctx, kr::SrMemory* mem, uint64_t addr);\n";
-    out << "#ifdef __cplusplus\n";
-    out << "}\n";
-    out << "#endif\n\n";
+    // Forward declare runtime functions (C-compatible)
+    out << "void* sr_rt_guest_to_host(GuestContext* ctx, uint64_t addr, uint64_t size, int write);\n";
+    out << "void  sr_rt_call(GuestContext* ctx, uint64_t target);\n";
+    out << "void  sr_rt_handle_svc(GuestContext* ctx, uint32_t svc_id);\n";
+    out << "uint64_t sr_ldr64(GuestContext* ctx, SrMemory* mem, uint64_t addr);\n\n";
 
     // Forward declare all functions
     for (const auto& module : modules_) {
         for (const auto& [addr, name] : module.functions) {
-            out << "void " << name << "(kr::SrCpuState* ctx);\n";
+            out << "void " << name << "(GuestContext* ctx);\n";
         }
     }
     out << "\n";
@@ -906,8 +895,8 @@ bool Generator::WriteMainEntryPoint() {
     out << "    printf(\"KRTDLRecomp - Starting...\\n\");\n\n";
     out << "    printf(\"KRTDLRecomp execution would start here.\\n\");\n\n";
     out << "    // Initialize CPU state\n";
-    out << "    kr::SrCpuState ctx = {0};\n";
-    out << "    kr::sr_cpu_init(&ctx);\n";
+    out << "    GuestContext ctx = {0};\n";
+    out << "    sr_cpu_init(&ctx);\n";
     out << "    ctx.pc = 0x15729FFED30ULL; // Main module entry point\n\n";
     out << "    // Call the main module entry function\n";
     out << "    // In a real implementation, this would be the actual entry point\n";

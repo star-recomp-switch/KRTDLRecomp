@@ -7,6 +7,9 @@
 #include <fstream>
 #include <sys/stat.h>
 #include <errno.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 // Path utilities (replacement for std::filesystem to avoid mingw64 linking issues)
 static bool path_exists(const std::string& path) {
     struct stat st;

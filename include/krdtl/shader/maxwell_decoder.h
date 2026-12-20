@@ -140,7 +140,7 @@ struct DecodedInstruction {
 // Decoder Class
 // ============================================================================
 
-class Decoder {
+KRTDL_API class Decoder {
 public:
     Decoder() = default;
     ~Decoder() = default;

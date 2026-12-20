@@ -5,7 +5,10 @@
 #include <krdtl/nso/nso.h>
 #include <iostream>
 #include <cstring>
+#include <sys/stat.h>
 #include <vector>
+#include <cstdlib>
+#include <string>
 
 using namespace krdtl::nso;
 
@@ -16,16 +19,26 @@ static bool file_exists(const char* path) {
     return false;
 }
 
+static bool directory_exists(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0 && (st.st_mode & S_IFDIR) != 0;
+}
+
+static std::string game_path_from_env(const char* name, const char* fallback) {
+    const char* value = std::getenv(name);
+    return (value && value[0] != '\0') ? value : fallback;
+}
+
 // Test with the actual ExeFS/main from the game dump
 TEST(NsoParser, ParseMainNso) {
-    const char* exefs_main = "D:/Claude Stuff/KRTDLRecomp/ExeFS/main";
+    const std::string exefs_main = game_path_from_env("KRTDL_EXEFS_PATH", "D:/switch/ExeFS1") + "/main";
 
-    if (!file_exists(exefs_main)) {
+    if (!file_exists(exefs_main.c_str())) {
         GTEST_SKIP() << "ExeFS/main not found at " << exefs_main;
     }
 
     NsoParser parser;
-    auto module = parser.parse_file(exefs_main);
+    auto module = parser.parse_file(exefs_main.c_str());
 
     ASSERT_TRUE(module.has_value()) << "Failed to parse NSO: " << parser.get_last_error();
 
@@ -73,9 +86,9 @@ TEST(NsoParser, ParseMainNso) {
 
 // Test parsing other ExeFS modules
 TEST(NsoParser, ParseOtherExeFSModules) {
-    const char* exefs_dir = "D:/Claude Stuff/KRTDLRecomp/ExeFS";
+    const std::string exefs_dir = game_path_from_env("KRTDL_EXEFS_PATH", "D:/switch/ExeFS1");
 
-    if (!file_exists(exefs_dir)) {
+    if (!directory_exists(exefs_dir.c_str())) {
         GTEST_SKIP() << "ExeFS directory not found";
     }
 
@@ -143,14 +156,14 @@ TEST(NsoParser, InvalidMagic) {
 // Test NSO section alignment (in memory, not file)
 // NSO sections are page-aligned in MEMORY (virtual_offset), not in file (offset)
 TEST(NsoParser, SectionAlignment) {
-    const char* exefs_main = "D:/Claude Stuff/KRTDLRecomp/ExeFS/main";
+    const std::string exefs_main = game_path_from_env("KRTDL_EXEFS_PATH", "D:/switch/ExeFS1") + "/main";
 
-    if (!file_exists(exefs_main)) {
+    if (!file_exists(exefs_main.c_str())) {
         GTEST_SKIP() << "ExeFS/main not found";
     }
 
     NsoParser parser;
-    auto module = parser.parse_file(exefs_main);
+    auto module = parser.parse_file(exefs_main.c_str());
 
     ASSERT_TRUE(module.has_value());
 

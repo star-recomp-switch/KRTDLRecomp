@@ -28,6 +28,9 @@ target_include_directories(krdtl_gui PRIVATE
     ${imgui_SOURCE_DIR}/backends
 )
 
+# gui_main.cpp defines main(); stop SDL2 from renaming it to SDL_main.
+target_compile_definitions(krdtl_gui PRIVATE SDL_MAIN_HANDLED)
+
 # Link project libraries first - no ucrtbase to avoid strtod conflicts
 # Static libraries provide their own strtod
 target_link_libraries(krdtl_gui PRIVATE

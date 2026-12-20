@@ -109,20 +109,26 @@ int main() {
         runtime_dir + "/hle_service.cpp\" \"" +
         platform_dir + "/memory.cpp\" \"" +
         platform_dir + "/thread.cpp\"";
-    auto compile = [&](const std::string& extra) {
+    auto compile = [&](const std::string& extra, bool quiet) {
         std::string c =
             "g++ -std=c++17 " + extra + " -I \"" + include_dir + "\" -I \"" +
-            runtime_dir + "\" " + sources + " -o \"" + out_exe + "\" 2>&1";
+            runtime_dir + "\" " + sources + " -o \"" + out_exe + "\"";
+#ifdef _WIN32
+        c += quiet ? " > nul 2>&1" : " 2>&1";
+#else
+        c += quiet ? " > /dev/null 2>&1" : " 2>&1";
+#endif
         return std::system(c.c_str());
     };
-    // Prefer UBSan; if the toolchain cannot provide it, retry plainly.
-    if (compile("-fsanitize=undefined -fno-sanitize-recover=all") != 0 &&
-        compile("") != 0) {
+    // Prefer UBSan; if the toolchain cannot provide it (for example MinGW
+    // without libubsan), retry plainly.
+    if (compile("-fsanitize=undefined -fno-sanitize-recover=all", true) != 0 &&
+        compile("", false) != 0) {
         return "";
     }
 
 #ifdef _WIN32
-    return RunCapture("\"" + out_exe + "\"");
+    return RunCapture(".\\" + out_exe);
 #else
     return RunCapture("\"./" + out_exe + "\"");
 #endif

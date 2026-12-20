@@ -10,6 +10,8 @@
 #include <optional>
 #include <array>
 
+#include "krdtl/export.h"
+
 namespace krdtl::shader {
 
 // ============================================================================
@@ -318,7 +320,7 @@ struct ShaderTranslationOptions {
 // Main Shader Translator Interface
 // ============================================================================
 
-class ShaderTranslator {
+KRTDL_API class ShaderTranslator {
 public:
     ShaderTranslator() = default;
     ~ShaderTranslator() = default;

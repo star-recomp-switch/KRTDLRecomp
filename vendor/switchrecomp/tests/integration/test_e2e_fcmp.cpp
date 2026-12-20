@@ -114,7 +114,7 @@ int main() {
     if (std::system(cmd.c_str()) != 0) return "";
 
 #ifdef _WIN32
-    return RunCapture("\"" + out_exe + "\"");
+    return RunCapture(".\\" + out_exe);
 #else
     return RunCapture("\"./" + out_exe + "\"");
 #endif
@@ -223,7 +223,7 @@ int main() {
     ASSERT_EQ(rc, 0) << "g++ compile failed for generated C:\n" << full;
 
 #ifdef _WIN32
-    const std::string output = RunCapture("\"" + out_exe + "\"");
+    const std::string output = RunCapture(".\\" + out_exe);
 #else
     const std::string output = RunCapture("\"./" + out_exe + "\"");
 #endif

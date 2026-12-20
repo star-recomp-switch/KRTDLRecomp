@@ -312,7 +312,7 @@ enum class BuiltIn : uint32_t {
 // SPIR-V Builder
 // ============================================================================
 
-class SpvBuilder {
+KRTDL_API class SpvBuilder {
 public:
     SpvBuilder() = default;
     ~SpvBuilder() = default;

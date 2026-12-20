@@ -3,19 +3,67 @@
 #include <gtest/gtest.h>
 #include <krdtl/hle/service.h>
 #include <krdtl/runtime.h>
-#include <memory>
-#include <thread>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <thread>
 
 using namespace kr::hle;
 using namespace kr;
 
-TEST(HleServiceManager, CreateAndGetServices) {
-    ServiceManager& sm = ServiceManager::instance();
+namespace {
 
-    // Create built-in services
-    Result result = ServiceFactory::create_builtin_services(sm);
-    EXPECT_EQ(result, Result::Success);
+constexpr const char* kDefaultExefsPath = "D:/switch/ExeFS1";
+constexpr const char* kDefaultRomfsPath = "D:/switch/RomFS";
+
+std::string GetEnvOr(const char* name, const char* fallback) {
+    const char* value = std::getenv(name);
+    return (value && value[0] != '\0') ? value : fallback;
+}
+
+std::string GetExefsPath() { return GetEnvOr("KRTDL_EXEFS_PATH", kDefaultExefsPath); }
+std::string GetRomfsPath() { return GetEnvOr("KRTDL_ROMFS_PATH", kDefaultRomfsPath); }
+
+void SetGamePaths() {
+    const std::string exefs = GetExefsPath();
+    const std::string romfs = GetRomfsPath();
+#ifdef _WIN32
+    _putenv_s("KRTDL_EXEFS_PATH", exefs.c_str());
+    _putenv_s("KRTDL_ROMFS_PATH", romfs.c_str());
+#else
+    setenv("KRTDL_EXEFS_PATH", exefs.c_str(), 1);
+    setenv("KRTDL_ROMFS_PATH", romfs.c_str(), 1);
+#endif
+}
+
+void ResetBuiltinServices() {
+    ServiceManager& sm = ServiceManager::instance();
+    for (const char* name : {"sm:", "fs:", "am:", "hid:", "time:", "set:", "nvn:", "savedata:"}) {
+        sm.unregister_service(name);
+    }
+}
+
+bool CreateBuiltinServices() {
+    ResetBuiltinServices();
+    ServiceManager& sm = ServiceManager::instance();
+    return ServiceFactory::create_builtin_services(sm) == Result::Success;
+}
+
+uint64_t HostFileSize(const std::string& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) return 0;
+    std::streampos pos = file.tellg();
+    return pos > 0 ? static_cast<uint64_t>(pos) : 0;
+}
+
+} // namespace
+
+TEST(HleServiceManager, CreateAndGetServices) {
+    ASSERT_TRUE(CreateBuiltinServices());
+    ServiceManager& sm = ServiceManager::instance();
 
     // Test getting services (core services that are always available)
     IService* sm_service = sm.get_service("sm:");
@@ -60,10 +108,8 @@ TEST(HleServiceManager, CreateAndGetServices) {
 }
 
 TEST(HleServiceManager, SessionCreation) {
+    ASSERT_TRUE(CreateBuiltinServices());
     ServiceManager& sm = ServiceManager::instance();
-
-    // Create services
-    ServiceFactory::create_builtin_services(sm);
 
     // Create session for sm:
     Session* session = sm.create_session("sm:");
@@ -85,8 +131,8 @@ TEST(HleServiceManager, SessionCreation) {
 }
 
 TEST(HleServiceManager, ServiceDispatch) {
+    ASSERT_TRUE(CreateBuiltinServices());
     ServiceManager& sm = ServiceManager::instance();
-    ServiceFactory::create_builtin_services(sm);
 
     // Test am: GetAppletType
     IService* am = sm.get_service("am:");
@@ -114,8 +160,8 @@ TEST(HleServiceManager, ServiceDispatch) {
 }
 
 TEST(HleServiceManager, SessionLifecycle) {
+    ASSERT_TRUE(CreateBuiltinServices());
     ServiceManager& sm = ServiceManager::instance();
-    ServiceFactory::create_builtin_services(sm);
 
     Session* s1 = sm.create_session("sm:");
     Session* s2 = sm.create_session("fs:");
@@ -134,8 +180,9 @@ TEST(HleServiceManager, SessionLifecycle) {
 }
 
 TEST(HleFileSystem, OpenFile) {
+    SetGamePaths();
+    ASSERT_TRUE(CreateBuiltinServices());
     ServiceManager& sm = ServiceManager::instance();
-    ServiceFactory::create_builtin_services(sm);
 
     IService* fs = sm.get_service("fs:");
     EXPECT_NE(fs, nullptr);
@@ -151,12 +198,17 @@ TEST(HleFileSystem, OpenFile) {
     uint64_t size = 0;
     result = fs->dispatch(nullptr, 6, &handle, sizeof(handle), &size, sizeof(size));
     EXPECT_EQ(result, Result::Success);
-    EXPECT_EQ(size, 5720825ull); // main.nso file size (5.46 MB)
+
+    const std::string exefs_main = GetExefsPath() + "/main";
+    const uint64_t expected_size = HostFileSize(exefs_main);
+    ASSERT_GT(expected_size, 0ull) << "cannot read " << exefs_main;
+    EXPECT_EQ(size, expected_size);
 }
 
 TEST(HleFileSystem, OpenDirectory) {
+    SetGamePaths();
+    ASSERT_TRUE(CreateBuiltinServices());
     ServiceManager& sm = ServiceManager::instance();
-    ServiceFactory::create_builtin_services(sm);
 
     IService* fs = sm.get_service("fs:");
     EXPECT_NE(fs, nullptr);

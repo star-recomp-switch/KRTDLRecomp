@@ -22,10 +22,23 @@ else()
     add_compile_options(-O2 -Wall -Wextra -Wno-unused-parameter)
 endif()
 
+# Use static libraries (we're linking against static .a files, not DLLs)
+add_compile_definitions(KRTDL_STATIC_LIB)
+
+# Add KRTDLRecomp cmake modules to find FindVMA.cmake
+# The cmake modules are in the source directory, but libraries are in the build directory
+# KRTDL_RUNTIME_DIR should point to the build directory; we also add the source cmake path
+if(EXISTS "${KRTDL_RUNTIME_DIR}/cmake/FindVMA.cmake")
+    list(APPEND CMAKE_MODULE_PATH "${KRTDL_RUNTIME_DIR}/cmake")
+else()
+    # Try the source directory
+    list(APPEND CMAKE_MODULE_PATH "${KRTDL_RUNTIME_DIR}/../cmake")
+endif()
+
 # Find KRTDLRecomp runtime libraries
 # Users should set KRTDL_RUNTIME_DIR to the KRTDLRecomp build directory
 find_path(KRTDL_INCLUDE_DIR krdtl/runtime.h
-    PATHS ${KRTDL_RUNTIME_DIR}/include
+    PATHS ${KRTDL_RUNTIME_DIR}/include ${KRTDL_RUNTIME_DIR}/../include
     NO_DEFAULT_PATH
 )
 find_library(KRTDL_RT_LIB krdtl_rt
@@ -56,6 +69,10 @@ find_library(KRTDL_CODEGEN_LIB krdtl_codegen
     PATHS ${KRTDL_RUNTIME_DIR}/lib
     NO_DEFAULT_PATH
 )
+find_library(KRTDL_HLE_LIB krdtl_hle
+    PATHS ${KRTDL_RUNTIME_DIR}/lib
+    NO_DEFAULT_PATH
+)
 
 # System dependencies
 find_package(SDL2 REQUIRED)
@@ -65,9 +82,9 @@ find_package(Zstd REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(FFmpeg REQUIRED)
 
-# Generated sources
-file(GLOB GENERATED_C_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/*.c")
-file(GLOB GENERATED_CPP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
+# Generated sources - include all subdirectories
+file(GLOB_RECURSE GENERATED_C_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/*.c")
+file(GLOB_RECURSE GENERATED_CPP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 
 # Main executable
 add_executable(krdtl_game
@@ -81,13 +98,17 @@ target_include_directories(krdtl_game PRIVATE
 )
 
 target_link_libraries(krdtl_game PRIVATE
+    # Use start-group/end-group to handle static library circular dependencies
+    -Wl,--start-group
+    ${KRTDL_KFL_LIB}
+    ${KRTDL_SHADER_LIB}
+    ${KRTDL_HLE_LIB}
     ${KRTDL_RT_LIB}
     ${KRTDL_NVN_LIB}
-    ${KRTDL_SHADER_LIB}
     ${KRTDL_BFRES_LIB}
-    ${KRTDL_KFL_LIB}
     ${KRTDL_NSO_LIB}
     ${KRTDL_CODEGEN_LIB}
+    -Wl,--end-group
     SDL2::SDL2
     Vulkan::Vulkan
     VMA::VMA
@@ -95,6 +116,8 @@ target_link_libraries(krdtl_game PRIVATE
     OpenSSL::SSL
     OpenSSL::Crypto
     FFmpeg::FFmpeg
+    # Link C++ standard library (needed because static libraries use C++)
+    stdc++
 )
 
 # Windows-specific

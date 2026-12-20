@@ -13,6 +13,8 @@
 #include <openssl/aes.h>
 #include <openssl/cmac.h>
 
+#include "krdtl/export.h"
+
 namespace krdtl::kfl {
 
 // -----------------------------------------------------------------------------
@@ -106,7 +108,7 @@ private:
 // Save Data Manager
 // -----------------------------------------------------------------------------
 
-class SaveDataManager {
+KRTDL_API class SaveDataManager {
 public:
     SaveDataManager();
     ~SaveDataManager();

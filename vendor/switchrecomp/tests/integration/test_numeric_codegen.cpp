@@ -97,7 +97,7 @@ TEST(NumericCodegen, EmittedSemanticsSurviveHostOptimization) {
     ASSERT_EQ(rc, 0) << "compile failed for emitted program:\n" << program;
 
 #ifdef _WIN32
-    const std::string run_cmd = "\"" + out_exe + "\"";
+    const std::string run_cmd = ".\\" + out_exe;
 #else
     const std::string run_cmd = "\"./" + out_exe + "\"";
 #endif

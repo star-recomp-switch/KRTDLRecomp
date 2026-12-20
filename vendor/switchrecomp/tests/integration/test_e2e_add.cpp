@@ -134,7 +134,7 @@ int main() {
     // Run the compiled binary and capture stdout. On POSIX the current
     // directory is typically not in PATH, so prefix with "./".
 #ifdef _WIN32
-    std::string run_cmd = "\"" + out_exe + "\"";
+    std::string run_cmd = ".\\" + out_exe;
 #else
     std::string run_cmd = "\"./" + out_exe + "\"";
 #endif

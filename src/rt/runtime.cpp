@@ -69,7 +69,7 @@ void* sr_rt_guest_to_host(SrCpuState* cpu, u64 addr, u64 size, int write) {
     return nullptr;
 }
 
-void sr_cpu_init(SrCpuState* cpu) {
+KRTDL_API void sr_cpu_init(SrCpuState* cpu) {
     std::memset(cpu, 0, sizeof(SrCpuState));
     cpu->pstate = 0; // NZCV = 0
 }
@@ -103,4 +103,164 @@ bool sr_rt_dispatch_thread_svc(SrCpuState* cpu, u32 svc_id) {
     return kr::dispatch_thread_svc(cpu, svc_id);
 }
 
+// Vector/SIMD helper functions implementation
+// Extract 32-bit single-precision float from vector register (lower 32 bits of low)
+KRTDL_API float sr_v_get_s(const void* v_reg) {
+    // The vector register is { u64 low, u64 high; }
+    // S register is lower 32 bits of low
+    const u64* low = static_cast<const u64*>(v_reg);
+    u32 bits = static_cast<u32>(*low & 0xFFFFFFFF);
+    return *reinterpret_cast<const float*>(&bits);
+}
+
+// Set 32-bit single-precision float in vector register (lower 32 bits of low)
+KRTDL_API void sr_v_set_s(void* v_reg, float value) {
+    u64* low = static_cast<u64*>(v_reg);
+    u32 bits = *reinterpret_cast<const u32*>(&value);
+    *low = (*low & 0xFFFFFFFF00000000ULL) | bits;
+}
+
+// Extract 64-bit double-precision float from vector register (lower 64 bits = low)
+KRTDL_API double sr_v_get_d(const void* v_reg) {
+    const u64* low = static_cast<const u64*>(v_reg);
+    u64 bits = *low;
+    return *reinterpret_cast<const double*>(&bits);
+}
+
+// Set 64-bit double-precision float in vector register (lower 64 bits = low)
+KRTDL_API void sr_v_set_d(void* v_reg, double value) {
+    u64* low = static_cast<u64*>(v_reg);
+    u64 bits = *reinterpret_cast<const u64*>(&value);
+    *low = bits;
+}
+
+// Lane-based access implementation
+// 128-bit register = 4 lanes of 32-bit floats (S)
+// Lane 0: bits 0-31 of low
+// Lane 1: bits 32-63 of low
+// Lane 2: bits 0-31 of high
+// Lane 3: bits 32-63 of high
+
+KRTDL_API float sr_v_get_lane_s(const void* v_reg, int lane) {
+    const auto* reg = static_cast<const SrCpuState*>(v_reg);
+    // This is a bit tricky - the v_reg points to the vector register struct {u64 low, high}
+    // But we're passed a pointer to the vector register struct, not the SrCpuState
+    // The v_reg points to the {u64 low, u64 high} struct
+    const u64* regs = static_cast<const u64*>(v_reg);
+    u64 low = regs[0];
+    u64 high = regs[1];
+
+    u32 bits = 0;
+    switch (lane) {
+        case 0: bits = static_cast<u32>(low & 0xFFFFFFFF); break;
+        case 1: bits = static_cast<u32>((low >> 32) & 0xFFFFFFFF); break;
+        case 2: bits = static_cast<u32>(high & 0xFFFFFFFF); break;
+        case 3: bits = static_cast<u32>((high >> 32) & 0xFFFFFFFF); break;
+        default: bits = 0; break;
+    }
+    return *reinterpret_cast<const float*>(&bits);
+}
+
+KRTDL_API void sr_v_set_lane_s(void* v_reg, int lane, float value) {
+    u64* regs = static_cast<u64*>(v_reg);
+    u64 low = regs[0];
+    u64 high = regs[1];
+    u32 bits = *reinterpret_cast<const u32*>(&value);
+
+    switch (lane) {
+        case 0: regs[0] = (low & 0xFFFFFFFF00000000ULL) | bits; break;
+        case 1: regs[0] = (low & 0x00000000FFFFFFFFULL) | (static_cast<u64>(bits) << 32); break;
+        case 2: regs[1] = (high & 0xFFFFFFFF00000000ULL) | bits; break;
+        case 3: regs[1] = (high & 0x00000000FFFFFFFFULL) | (static_cast<u64>(bits) << 32); break;
+        default: break;
+    }
+}
+
+// 64-bit lane access (2 lanes per 128-bit register)
+KRTDL_API double sr_v_get_lane_d(const void* v_reg, int lane) {
+    const u64* regs = static_cast<const u64*>(v_reg);
+    u64 bits = (lane == 0) ? regs[0] : regs[1];
+    return *reinterpret_cast<const double*>(&bits);
+}
+
+KRTDL_API void sr_v_set_lane_d(void* v_reg, int lane, double value) {
+    u64* regs = static_cast<u64*>(v_reg);
+    u64 bits = *reinterpret_cast<const u64*>(&value);
+    if (lane == 0) regs[0] = bits;
+    else if (lane == 1) regs[1] = bits;
+}
+
+// Bulk load/store implementation (16 bytes = 4 floats)
+KRTDL_API void sr_v_load16(void* v_reg, const float* src) {
+    u64* regs = static_cast<u64*>(v_reg);
+    // Load 4 floats (16 bytes) into low and high
+    regs[0] = *reinterpret_cast<const u64*>(src);
+    regs[1] = *reinterpret_cast<const u64*>(src + 2);
+}
+
+KRTDL_API void sr_v_store16(const void* v_reg, float* dst) {
+    const u64* regs = static_cast<const u64*>(v_reg);
+    *reinterpret_cast<u64*>(dst) = regs[0];
+    *reinterpret_cast<u64*>(dst + 2) = regs[1];
+}
+
 } // namespace kr
+
+// C-compatible wrapper functions (extern "C" linkage)
+extern "C" {
+
+KRTDL_API void sr_cpu_init(GuestContext* cpu) {
+    return kr::sr_cpu_init(reinterpret_cast<kr::SrCpuState*>(cpu));
+}
+
+KRTDL_API bool sr_memory_init(SrMemory* mem, void* base, uint64_t size) {
+    return kr::sr_memory_init(reinterpret_cast<kr::SrMemory*>(mem), base, size);
+}
+
+KRTDL_API void sr_cpu_reset(GuestContext* cpu) {
+    return kr::sr_cpu_reset(reinterpret_cast<kr::SrCpuState*>(cpu));
+}
+
+KRTDL_API uint64_t sr_cpu_execute(GuestContext* cpu, SrMemory* mem, uint64_t entry_point) {
+    return kr::sr_cpu_execute(reinterpret_cast<kr::SrCpuState*>(cpu), reinterpret_cast<kr::SrMemory*>(mem), entry_point);
+}
+
+KRTDL_API bool sr_rt_dispatch_thread_svc(GuestContext* cpu, uint32_t svc_id) {
+    return kr::sr_rt_dispatch_thread_svc(reinterpret_cast<kr::SrCpuState*>(cpu), svc_id);
+}
+
+KRTDL_API void sr_thread_set_cpu_state(GuestContext* cpu) {
+    return kr::sr_thread_set_cpu_state(reinterpret_cast<kr::SrCpuState*>(cpu));
+}
+
+KRTDL_API GuestContext* sr_thread_get_cpu_state() {
+    return reinterpret_cast<GuestContext*>(kr::sr_thread_get_cpu_state());
+}
+
+KRTDL_API uint64_t sr_ldr64(GuestContext* cpu, SrMemory* mem, uint64_t addr) {
+    return kr::sr_ldr64(reinterpret_cast<kr::SrCpuState*>(cpu), reinterpret_cast<kr::SrMemory*>(mem), addr);
+}
+
+KRTDL_API void sr_str64(GuestContext* cpu, SrMemory* mem, uint64_t addr, uint64_t value) {
+    return kr::sr_str64(reinterpret_cast<kr::SrCpuState*>(cpu), reinterpret_cast<kr::SrMemory*>(mem), addr, value);
+}
+
+KRTDL_API void sr_rt_call(GuestContext* ctx, uint64_t target) {
+    return kr::sr_rt_call(reinterpret_cast<kr::SrCpuState*>(ctx), target);
+}
+
+KRTDL_API void sr_rt_handle_svc(GuestContext* ctx, uint32_t svc_id) {
+    return kr::sr_rt_handle_svc(reinterpret_cast<kr::SrCpuState*>(ctx), svc_id);
+}
+
+KRTDL_API void* sr_rt_guest_to_host(GuestContext* ctx, uint64_t addr, uint64_t size, int write) {
+    return kr::sr_rt_guest_to_host(reinterpret_cast<kr::SrCpuState*>(ctx), addr, size, write);
+}
+
+KRTDL_API void sr_rt_register_function(uint64_t guest_addr, void (*fn)(GuestContext*)) {
+    // No-op for C API - functions are registered via the generated code
+    (void)guest_addr;
+    (void)fn;
+}
+
+} // extern "C"

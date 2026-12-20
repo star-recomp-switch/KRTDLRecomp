@@ -6,6 +6,8 @@
 #if defined(_WIN32) || defined(__CYGWIN__)
   #if defined(KRTDL_RUNTIME_EXPORTS)
     #define KRTDL_API __declspec(dllexport)
+  #elif defined(KRTDL_STATIC_LIB)
+    #define KRTDL_API
   #else
     #define KRTDL_API __declspec(dllimport)
   #endif

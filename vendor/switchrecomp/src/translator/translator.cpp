@@ -132,7 +132,11 @@ bool DecodeAddImm(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock
     u32 imm12 = ExtractBits(word, 22, 10);
     u32 rn = ExtractBits(word, 9, 5);
     u64 imm = static_cast<u64>(imm12) << (sh * 12);
-    bb->Append(cache.builder->CreateAdd(cache.Reg(rn), cache.Imm(imm)));
+    // Evaluate operands explicitly so constant ids do not depend on the
+    // compiler's function-argument evaluation order.
+    Constant* imm_c = cache.Imm(imm);
+    Constant* rn_c = cache.Reg(rn);
+    bb->Append(cache.builder->CreateAdd(rn_c, imm_c));
     return true;
 }
 
@@ -141,7 +145,9 @@ bool DecodeSubImm(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock
     u32 imm12 = ExtractBits(word, 22, 10);
     u32 rn = ExtractBits(word, 9, 5);
     u64 imm = static_cast<u64>(imm12) << (sh * 12);
-    bb->Append(cache.builder->CreateSub(cache.Reg(rn), cache.Imm(imm)));
+    Constant* imm_c = cache.Imm(imm);
+    Constant* rn_c = cache.Reg(rn);
+    bb->Append(cache.builder->CreateSub(rn_c, imm_c));
     return true;
 }
 
@@ -154,7 +160,9 @@ bool DecodeMovz(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* 
     u32 imm16 = ExtractBits(word, 20, 5);
     u32 rd = ExtractBits(word, 4, 0);
     u64 imm = static_cast<u64>(imm16) << (hw * 16);
-    bb->Append(cache.builder->CreateMov(cache.Reg(rd), cache.Imm(imm)));
+    Constant* imm_c = cache.Imm(imm);
+    Constant* rd_c = cache.Reg(rd);
+    bb->Append(cache.builder->CreateMov(rd_c, imm_c));
     return true;
 }
 
@@ -177,14 +185,18 @@ bool DecodeAddReg(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock
     u32 rn = ExtractBits(word, 9, 5);
     if (shift == 3u) return false; // ROR unsupported
     if (imm6 == 0u) {
-        bb->Append(cache.builder->CreateAdd(cache.Reg(rn), cache.Reg(rm)));
+        Constant* rm_c = cache.Reg(rm);
+        Constant* rn_c = cache.Reg(rn);
+        bb->Append(cache.builder->CreateAdd(rn_c, rm_c));
         return true;
     }
+    Constant* imm_c = cache.Imm(imm6);
+    Constant* rm_c = cache.Reg(rm);
     Instruction* shifted = nullptr;
     switch (shift) {
-        case 0u: shifted = cache.builder->CreateShl(cache.Reg(rm), cache.Imm(imm6)); break;
-        case 1u: shifted = cache.builder->CreateShr(cache.Reg(rm), cache.Imm(imm6)); break;
-        case 2u: shifted = cache.builder->CreateSar(cache.Reg(rm), cache.Imm(imm6)); break;
+        case 0u: shifted = cache.builder->CreateShl(rm_c, imm_c); break;
+        case 1u: shifted = cache.builder->CreateShr(rm_c, imm_c); break;
+        case 2u: shifted = cache.builder->CreateSar(rm_c, imm_c); break;
         default: return false;
     }
     bb->Append(shifted);
@@ -195,28 +207,36 @@ bool DecodeAddReg(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock
 bool DecodeSubReg(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* bb) {
     u32 rn = ExtractBits(word, 9, 5);
     u32 rm = ExtractBits(word, 20, 16);
-    bb->Append(cache.builder->CreateSub(cache.Reg(rn), cache.Reg(rm)));
+    Constant* rm_c = cache.Reg(rm);
+    Constant* rn_c = cache.Reg(rn);
+    bb->Append(cache.builder->CreateSub(rn_c, rm_c));
     return true;
 }
 
 bool DecodeAnd(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* bb) {
     u32 rn = ExtractBits(word, 9, 5);
     u32 rm = ExtractBits(word, 20, 16);
-    bb->Append(cache.builder->CreateAnd(cache.Reg(rn), cache.Reg(rm)));
+    Constant* rm_c = cache.Reg(rm);
+    Constant* rn_c = cache.Reg(rn);
+    bb->Append(cache.builder->CreateAnd(rn_c, rm_c));
     return true;
 }
 
 bool DecodeOrr(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* bb) {
     u32 rn = ExtractBits(word, 9, 5);
     u32 rm = ExtractBits(word, 20, 16);
-    bb->Append(cache.builder->CreateOr(cache.Reg(rn), cache.Reg(rm)));
+    Constant* rm_c = cache.Reg(rm);
+    Constant* rn_c = cache.Reg(rn);
+    bb->Append(cache.builder->CreateOr(rn_c, rm_c));
     return true;
 }
 
 bool DecodeEor(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* bb) {
     u32 rn = ExtractBits(word, 9, 5);
     u32 rm = ExtractBits(word, 20, 16);
-    bb->Append(cache.builder->CreateXor(cache.Reg(rn), cache.Reg(rm)));
+    Constant* rm_c = cache.Reg(rm);
+    Constant* rn_c = cache.Reg(rn);
+    bb->Append(cache.builder->CreateXor(rn_c, rm_c));
     return true;
 }
 
@@ -230,10 +250,14 @@ bool DecodeUbfm(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* 
     if (immr == 0) {
         // LSL: shift = esize - 1 - imms.
         u32 shift = (esize - 1) - imms;
-        bb->Append(cache.builder->CreateShl(cache.Reg(rn), cache.Imm(shift)));
+        Constant* shift_c = cache.Imm(shift);
+        Constant* rn_c = cache.Reg(rn);
+        bb->Append(cache.builder->CreateShl(rn_c, shift_c));
     } else {
         // LSR: shift = immr.
-        bb->Append(cache.builder->CreateShr(cache.Reg(rn), cache.Imm(immr)));
+        Constant* shift_c = cache.Imm(immr);
+        Constant* rn_c = cache.Reg(rn);
+        bb->Append(cache.builder->CreateShr(rn_c, shift_c));
     }
     return true;
 }
@@ -242,7 +266,9 @@ bool DecodeSbfm(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* 
     // ASR (alias of SBFM with imms = esize-1): shift = immr.
     u32 immr = ExtractBits(word, 21, 16);
     u32 rn = ExtractBits(word, 9, 5);
-    bb->Append(cache.builder->CreateSar(cache.Reg(rn), cache.Imm(immr)));
+    Constant* shift_c = cache.Imm(immr);
+    Constant* rn_c = cache.Reg(rn);
+    bb->Append(cache.builder->CreateSar(rn_c, shift_c));
     return true;
 }
 
@@ -261,7 +287,9 @@ bool DecodeLdr(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* b
 bool DecodeStr(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* bb) {
     u32 rn = ExtractBits(word, 9, 5);
     u32 rt = ExtractBits(word, 4, 0);
-    bb->Append(cache.builder->CreateStore(cache.Reg(rn), cache.Reg(rt)));
+    Constant* rt_c = cache.Reg(rt);
+    Constant* rn_c = cache.Reg(rn);
+    bb->Append(cache.builder->CreateStore(rn_c, rt_c));
     return true;
 }
 
@@ -417,9 +445,9 @@ bool DecodeAdrp(u32 word, u64 guest_addr, ConstantCache& cache, BasicBlock* bb) 
     u64 imm = SignExtend((static_cast<u64>(immhi) << 2) | immlo, 21);
     u64 page = guest_addr & ~0xFFFULL;
     u64 offset = imm << 12;
-    bb->Append(cache.builder->CreateAdd(
-        cache.builder->CreateConstant(page, Type::U64()),
-        cache.builder->CreateConstant(offset, Type::U64())));
+    Constant* offset_c = cache.builder->CreateConstant(offset, Type::U64());
+    Constant* page_c = cache.builder->CreateConstant(page, Type::U64());
+    bb->Append(cache.builder->CreateAdd(page_c, offset_c));
     return true;
 }
 
@@ -464,7 +492,9 @@ bool DecodeMadd(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* 
     u32 rm = ExtractBits(word, 20, 16);
     u32 ra = ExtractBits(word, 14, 10);
     u32 rn = ExtractBits(word, 9, 5);
-    Instruction* mul = cache.builder->CreateMul(cache.Reg(rn), cache.Reg(rm));
+    Constant* rm_c = cache.Reg(rm);
+    Constant* rn_c = cache.Reg(rn);
+    Instruction* mul = cache.builder->CreateMul(rn_c, rm_c);
     bb->Append(mul);
     bb->Append(cache.builder->CreateAdd(mul, cache.Reg(ra)));
     return true;
@@ -475,7 +505,9 @@ bool DecodeMsub(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* 
     u32 rm = ExtractBits(word, 20, 16);
     u32 ra = ExtractBits(word, 14, 10);
     u32 rn = ExtractBits(word, 9, 5);
-    Instruction* mul = cache.builder->CreateMul(cache.Reg(rn), cache.Reg(rm));
+    Constant* rm_c = cache.Reg(rm);
+    Constant* rn_c = cache.Reg(rn);
+    Instruction* mul = cache.builder->CreateMul(rn_c, rm_c);
     bb->Append(mul);
     bb->Append(cache.builder->CreateSub(mul, cache.Reg(ra)));
     return true;
@@ -485,7 +517,9 @@ bool DecodeLdrReg(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock
     // LDR Xt, [Xn, Xm]: load from base + index register.
     u32 rm = ExtractBits(word, 20, 16);
     u32 rn = ExtractBits(word, 9, 5);
-    Instruction* addr = cache.builder->CreateAdd(cache.Reg(rn), cache.Reg(rm));
+    Constant* rm_c = cache.Reg(rm);
+    Constant* rn_c = cache.Reg(rn);
+    Instruction* addr = cache.builder->CreateAdd(rn_c, rm_c);
     bb->Append(addr);
     bb->Append(cache.builder->CreateLoad(addr, Type::U64()));
     return true;
@@ -496,7 +530,9 @@ bool DecodeStrReg(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock
     u32 rm = ExtractBits(word, 20, 16);
     u32 rn = ExtractBits(word, 9, 5);
     u32 rt = ExtractBits(word, 4, 0);
-    Instruction* addr = cache.builder->CreateAdd(cache.Reg(rn), cache.Reg(rm));
+    Constant* rm_c = cache.Reg(rm);
+    Constant* rn_c = cache.Reg(rn);
+    Instruction* addr = cache.builder->CreateAdd(rn_c, rm_c);
     bb->Append(addr);
     bb->Append(cache.builder->CreateStore(addr, cache.Reg(rt)));
     return true;
@@ -510,8 +546,9 @@ bool DecodeMovk(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* 
     u64 shift = static_cast<u64>(hw) * 16;
     u64 mask = ~(0xFFFFULL << shift);
     u64 value = static_cast<u64>(imm16) << shift;
-    Instruction* masked = cache.builder->CreateAnd(cache.Reg(rd),
-        cache.builder->CreateConstant(mask, Type::U64()));
+    Constant* mask_c = cache.builder->CreateConstant(mask, Type::U64());
+    Constant* rd_c = cache.Reg(rd);
+    Instruction* masked = cache.builder->CreateAnd(rd_c, mask_c);
     bb->Append(masked);
     bb->Append(cache.builder->CreateOr(masked,
         cache.builder->CreateConstant(value, Type::U64())));
@@ -534,7 +571,9 @@ bool DecodeFmovReg(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBloc
     // FMOV Sd, Sn -> Mov(FReg(rd), FReg(rn)).
     u32 rn = ExtractBits(word, 9, 5);
     u32 rd = ExtractBits(word, 4, 0);
-    bb->Append(cache.builder->CreateMov(cache.FReg(rd), cache.FReg(rn)));
+    Constant* rn_c = cache.FReg(rn);
+    Constant* rd_c = cache.FReg(rd);
+    bb->Append(cache.builder->CreateMov(rd_c, rn_c));
     return true;
 }
 
@@ -581,7 +620,9 @@ bool DecodeStrS(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* 
     // STR St, [Xn, #imm]: Store(Xn base, FReg(rt) value).
     u32 rn = ExtractBits(word, 9, 5);
     u32 rt = ExtractBits(word, 4, 0);
-    bb->Append(cache.builder->CreateStore(cache.Reg(rn), cache.FReg(rt)));
+    Constant* rt_c = cache.FReg(rt);
+    Constant* rn_c = cache.Reg(rn);
+    bb->Append(cache.builder->CreateStore(rn_c, rt_c));
     return true;
 }
 
@@ -652,7 +693,9 @@ bool DecodeStrD(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* 
     // STR Dt, [Xn, #imm]: Store(Xn base, DReg(rt) value).
     u32 rn = ExtractBits(word, 9, 5);
     u32 rt = ExtractBits(word, 4, 0);
-    bb->Append(cache.builder->CreateStore(cache.Reg(rn), cache.DReg(rt)));
+    Constant* rt_c = cache.DReg(rt);
+    Constant* rn_c = cache.Reg(rn);
+    bb->Append(cache.builder->CreateStore(rn_c, rt_c));
     return true;
 }
 

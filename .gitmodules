@@ -1,6 +1,6 @@
 [submodule "vendor/switchrecomp"]
 	path = vendor/switchrecomp
-	url = https://github.com/kaiyao7/SwitchRecomp
+	url = https://github.com/star-recomp-switch/SwitchRecomp.git
 	branch = main
 [submodule "vendor/vma"]
 	path = vendor/vma

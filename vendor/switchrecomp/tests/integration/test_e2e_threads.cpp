@@ -181,7 +181,7 @@ int main() {
     ASSERT_EQ(rc, 0) << "g++ compile failed:\n" << full;
 
 #ifdef _WIN32
-    std::string run_cmd = "\"" + out_exe + "\"";
+    std::string run_cmd = ".\\" + out_exe;
 #else
     std::string run_cmd = "\"./" + out_exe + "\"";
 #endif
