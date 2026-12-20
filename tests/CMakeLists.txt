@@ -74,6 +74,40 @@ set_tests_properties(krdtl_nso_unit PROPERTIES
 
 
 # -----------------------------------------------------------------------------
+# Test target: generic game-file loader and game profiles
+# -----------------------------------------------------------------------------
+add_executable(krdtl_game_loader_tests
+    unit/test_game_loader.cpp
+)
+
+target_include_directories(krdtl_game_loader_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+
+target_link_libraries(krdtl_game_loader_tests PRIVATE
+    krdtl_loader
+    OpenSSL::Crypto
+    GTest::gtest_main
+)
+
+target_compile_features(krdtl_game_loader_tests PRIVATE cxx_std_20)
+
+# Add mingw64 C++ stdlib includes for clang
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MINGW64_CXX_INCLUDE_DIR)
+    target_include_directories(krdtl_game_loader_tests SYSTEM PRIVATE
+        ${MINGW64_CXX_INCLUDE_DIR}
+        ${MINGW64_CXX_ARCH_INCLUDE_DIR}
+    )
+endif()
+
+add_test(
+    NAME krdtl_loader_unit
+    COMMAND $<TARGET_FILE:krdtl_game_loader_tests>
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+set_tests_properties(krdtl_loader_unit PROPERTIES TIMEOUT 120 LABELS "loader;unit")
+
+# -----------------------------------------------------------------------------
 # Test target 2: End-to-end integer instruction tests (DISABLED - Capstone version issues)
 # Runs SwitchRecomp's integer instruction tests against our full pipeline
 # (decode -> IR -> C -> compile -> execute -> verify)

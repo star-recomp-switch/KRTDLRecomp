@@ -3,7 +3,7 @@
 ## Current Status: PRE-ALPHA (Planning Phase)
 
 **Last Updated:** 2026-11-29
-**Target Game:** Kirby's Return to Dream Land Deluxe (0100B6701432C000)
+**Target Game:** Kirby's Return to Dream Land Deluxe (01006B601380E000)
 **Base Fork:** xtamqispeak/KRTDLRecomp (Super Kirby Clash Recomp)
 
 ---

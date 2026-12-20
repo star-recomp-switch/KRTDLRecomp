@@ -40,12 +40,25 @@ static bool file_exists(const char* path) {
     return false;
 }
 
+static bool directory_exists(const char* path) {
+#ifdef _WIN32
+    DWORD attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
 int PrintUsage(const char* argv0) {
     std::cerr << "Usage: " << argv0 << " [options]\n"
               << "Options:\n"
               << "  --exefs <path>    Path to ExeFS directory\n"
               << "  --romfs <path>    Path to RomFS directory\n"
               << "  --keys <path>     Path to prod.keys file\n"
+              << "  --game <path>     Game directory, NSP or XCI package\n"
+              << "  --profile <path>  Game profile JSON (default: built-in KRTDL profile)\n"
+              << "  --extract <path>  Directory for unpacked package files (default: <out>/extracted)\n"
               << "  --out <path>      Output directory for generated C code\n"
               << "  -v, --verbose     Verbose output\n"
               << "  -h, --help        Show this help\n";
@@ -61,6 +74,12 @@ bool ParseArgs(int argc, char* argv[], gen::GeneratorOptions& opts) {
             opts.romfs_path = argv[++i];
         } else if (arg == "--keys" && i + 1 < argc) {
             opts.keys_path = argv[++i];
+        } else if (arg == "--game" && i + 1 < argc) {
+            opts.game_path = argv[++i];
+        } else if (arg == "--profile" && i + 1 < argc) {
+            opts.profile_path = argv[++i];
+        } else if (arg == "--extract" && i + 1 < argc) {
+            opts.extract_dir = argv[++i];
         } else if (arg == "--out" && i + 1 < argc) {
             opts.output_dir = argv[++i];
         } else if (arg == "-v" || arg == "--verbose") {
@@ -78,33 +97,45 @@ bool ParseArgs(int argc, char* argv[], gen::GeneratorOptions& opts) {
 }
 
 bool ValidateInputs(const gen::GeneratorOptions& opts) {
-    if (opts.exefs_path.empty()) {
-        std::cerr << "Error: --exefs is required\n";
-        return false;
-    }
-    if (opts.romfs_path.empty()) {
-        std::cerr << "Error: --romfs is required\n";
-        return false;
-    }
-    if (opts.keys_path.empty()) {
-        std::cerr << "Error: --keys is required\n";
-        return false;
-    }
     if (opts.output_dir.empty()) {
         std::cerr << "Error: --out is required\n";
         return false;
     }
 
-    if (!file_exists(opts.exefs_path.c_str())) {
-        std::cerr << "Error: ExeFS path does not exist: " << opts.exefs_path << "\n";
-        return false;
+    if (opts.game_path.empty()) {
+        if (opts.exefs_path.empty()) {
+            std::cerr << "Error: --exefs or --game is required\n";
+            return false;
+        }
+        if (opts.romfs_path.empty()) {
+            std::cerr << "Error: --romfs is required with --exefs\n";
+            return false;
+        }
+        if (!file_exists(opts.exefs_path.c_str())) {
+            std::cerr << "Error: ExeFS path does not exist: " << opts.exefs_path << "\n";
+            return false;
+        }
+        if (!file_exists(opts.romfs_path.c_str())) {
+            std::cerr << "Error: RomFS path does not exist: " << opts.romfs_path << "\n";
+            return false;
+        }
+    } else {
+        if (!file_exists(opts.game_path.c_str())) {
+            std::cerr << "Error: Game path does not exist: " << opts.game_path << "\n";
+            return false;
+        }
+        if (!directory_exists(opts.game_path.c_str()) && opts.keys_path.empty()) {
+            std::cerr << "Error: --keys is required for NSP/XCI packages\n";
+            return false;
+        }
     }
-    if (!file_exists(opts.romfs_path.c_str())) {
-        std::cerr << "Error: RomFS path does not exist: " << opts.romfs_path << "\n";
-        return false;
-    }
-    if (!file_exists(opts.keys_path.c_str())) {
+
+    if (!opts.keys_path.empty() && !file_exists(opts.keys_path.c_str())) {
         std::cerr << "Error: prod.keys path does not exist: " << opts.keys_path << "\n";
+        return false;
+    }
+    if (!opts.profile_path.empty() && !file_exists(opts.profile_path.c_str())) {
+        std::cerr << "Error: Profile path does not exist: " << opts.profile_path << "\n";
         return false;
     }
 
@@ -113,7 +144,7 @@ bool ValidateInputs(const gen::GeneratorOptions& opts) {
 
 int main(int argc, char* argv[]) {
     std::cout << "KRTDLRecomp Generator v0.1.0\n";
-    std::cout << "Static recompilation pipeline for Kirby's Return to Dream Land Deluxe\n\n";
+    std::cout << "Static recompilation pipeline for Nintendo Switch games\n\n";
 
     gen::GeneratorOptions opts;
     if (!ParseArgs(argc, argv, opts)) {
@@ -125,9 +156,11 @@ int main(int argc, char* argv[]) {
     }
 
     if (opts.verbose) {
-        std::cout << "ExeFS: " << opts.exefs_path << "\n";
-        std::cout << "RomFS: " << opts.romfs_path << "\n";
-        std::cout << "Keys:  " << opts.keys_path << "\n";
+        if (!opts.game_path.empty()) std::cout << "Game:  " << opts.game_path << "\n";
+        if (!opts.exefs_path.empty()) std::cout << "ExeFS: " << opts.exefs_path << "\n";
+        if (!opts.romfs_path.empty()) std::cout << "RomFS: " << opts.romfs_path << "\n";
+        if (!opts.keys_path.empty()) std::cout << "Keys:  " << opts.keys_path << "\n";
+        if (!opts.profile_path.empty()) std::cout << "Profile: " << opts.profile_path << "\n";
         std::cout << "Out:   " << opts.output_dir << "\n\n";
     }
 

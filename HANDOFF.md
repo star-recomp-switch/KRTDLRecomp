@@ -21,7 +21,7 @@ This document captures critical context for developers picking up this project. 
 
 **Action Items:**
 - Fork repo → rename to KRTDLRecomp
-- Update Title ID: `01003FB00C5A8000` → `0100B6701432C000`
+- Update Title ID: `01003FB00C5A8000` → `01006B601380E000`
 - Update all "KRTDLRecomp" → "KRTDLRecomp" branding
 - Verify NSO module list matches Dream Land Deluxe
 
@@ -69,7 +69,7 @@ This document captures critical context for developers picking up this project. 
 
 ```
 Kirby's Return to Dream Land Deluxe
-Title ID: 0100B6701432C000
+Title ID: 01006B601380E000
 GameTDB: A2JYA
 Region: All (region-free)
 Versions: 1.0.0 (launch), 1.0.1, 1.1.0 (likely)

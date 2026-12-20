@@ -1,1 +1,11 @@
 build/
+
+# User game files and keys: never commit
+*.nsp
+*.xci
+*.nca
+*.tik
+prod.keys
+title.keys
+*.keys
+keys.txt

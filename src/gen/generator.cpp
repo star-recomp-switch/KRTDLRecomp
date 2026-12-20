@@ -26,6 +26,29 @@
 
 namespace krdtl::gen {
 
+namespace {
+
+std::string EscapeToml(const std::string& value) {
+    std::string out;
+    out.reserve(value.size());
+    for (unsigned char c : value) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"': out += "\\\""; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) out += ' ';
+                else out.push_back(static_cast<char>(c));
+                break;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 Generator::Generator(const GeneratorOptions& options)
     : options_(options) {}
 
@@ -128,6 +151,16 @@ size_t Generator::SplitAndWriteCCode(const std::string& c_code, const std::strin
 bool Generator::Run() {
     std::cout << "[Generator] Starting generation pipeline...\n";
 
+    // Step 0: Load the game profile and resolve game files
+    if (!LoadProfile()) {
+        std::cerr << "[Generator] Failed to load game profile\n";
+        return false;
+    }
+    if (!ResolveGameSource()) {
+        std::cerr << "[Generator] Failed to resolve game files\n";
+        return false;
+    }
+
     // Step 1: Validate and parse prod.keys
     if (!ParseKeys()) {
         std::cerr << "[Generator] Failed to parse prod.keys\n";
@@ -182,7 +215,69 @@ bool Generator::Run() {
     return true;
 }
 
+bool Generator::LoadProfile() {
+    if (!options_.profile_path.empty()) {
+        std::string error;
+        if (!game::GameProfile::LoadFromFile(options_.profile_path, profile_, &error)) {
+            std::cerr << "[Generator] Profile error: " << error << "\n";
+            return false;
+        }
+        std::cout << "[Generator] Loaded profile: " << profile_.title_id << " (" << profile_.title_name
+                  << ", " << profile_.PlatformName() << ", " << profile_.GraphicsName() << ")\n";
+    } else {
+        profile_ = game::GameProfile::DefaultKrtdl();
+        std::cout << "[Generator] Using built-in KRTDL profile\n";
+    }
+    return true;
+}
+
+bool Generator::ResolveGameSource() {
+    game::KeySet key_set;
+    if (!options_.keys_path.empty()) {
+        std::string error;
+        if (!key_set.LoadFromFile(options_.keys_path, &error)) {
+            std::cerr << "[Generator] Failed to load keys: " << error << "\n";
+            return false;
+        }
+    }
+
+    game::GameLoader loader(options_.keys_path.empty() ? nullptr : &key_set);
+    game::LoadedGame loaded;
+    std::string error;
+    if (!options_.game_path.empty()) {
+        std::string work_dir = options_.extract_dir.empty()
+            ? (options_.output_dir + "/extracted") : options_.extract_dir;
+        if (!loader.Load(options_.game_path, profile_, work_dir, loaded, &error)) {
+            std::cerr << "[Generator] Game loader error: " << error << "\n";
+            return false;
+        }
+        options_.exefs_path = loaded.exefs_dir;
+        options_.romfs_path = loaded.romfs_dir;
+    } else {
+        if (!loader.LoadFromDirectories(options_.exefs_path, options_.romfs_path, profile_, loaded, &error)) {
+            std::cerr << "[Generator] Game files error: " << error << "\n";
+            return false;
+        }
+    }
+
+    loaded_game_ = loaded;
+    profile_ = loaded.profile;
+    if (loaded.detected_title_id != 0) profile_.title_id = loaded.detected_title_id_hex;
+    std::cout << "[Generator] Game: " << profile_.title_id << " (" << profile_.title_name << ")\n";
+    std::cout << "[Generator] ExeFS: " << options_.exefs_path << "\n";
+    std::cout << "[Generator] RomFS: " << (options_.romfs_path.empty() ? "(none)" : options_.romfs_path) << "\n";
+    for (const auto& module : loaded.missing_modules) {
+        std::cout << "[Generator] Note: module not present in ExeFS: " << module << "\n";
+    }
+    return true;
+}
+
 bool Generator::ParseKeys() {
+    if (options_.keys_path.empty()) {
+        std::cout << "[Generator] No keys path given; continuing without prod.keys\n";
+        keys_parsed_ = true;
+        return true;
+    }
     std::cout << "[Generator] Parsing prod.keys from " << options_.keys_path << "\n";
 
     FILE* f = fopen(options_.keys_path.c_str(), "rb");
@@ -301,25 +396,25 @@ bool Generator::ParseKeys() {
 bool Generator::ExtractNsoModules() {
     std::cout << "[Generator] Extracting NSO modules from ExeFS\n";
 
-    // Look for main NSO and other modules using C-style directory iteration
-    // Check for known module names
-    const char* known_modules[] = {"main", "rtld", "sdk", "subsdk0", nullptr};
-    for (int i = 0; known_modules[i]; ++i) {
-        std::string full_path = options_.exefs_path + "/" + known_modules[i];
+    // Use the module list from the game profile
+    bool has_main = false;
+    for (const auto& name : profile_.modules) {
+        std::string full_path = options_.exefs_path + "/" + name;
         FILE* f = fopen(full_path.c_str(), "rb");
         if (f) {
             fclose(f);
             NsoModule module;
-            module.name = known_modules[i];
+            module.name = name;
             module.path = full_path;
-            module.is_main = (std::string(known_modules[i]) == "main");
+            module.is_main = (name == "main");
+            if (module.is_main) has_main = true;
             modules_.push_back(std::move(module));
-            std::cout << "[Generator] Found NSO module: " << known_modules[i] << "\n";
+            std::cout << "[Generator] Found NSO module: " << name << "\n";
         }
     }
 
-    if (modules_.empty()) {
-        std::cerr << "[Generator] No NSO modules found in ExeFS\n";
+    if (modules_.empty() || !has_main) {
+        std::cerr << "[Generator] No main NSO module found in ExeFS (check profile modules)\n";
         return false;
     }
 
@@ -484,6 +579,10 @@ bool Generator::ProcessModule(const NsoModule& module) {
 }
 
 bool Generator::TranslateShaders() {
+    if (options_.romfs_path.empty()) {
+        std::cout << "[Generator] No RomFS path; skipping shader translation\n";
+        return true;
+    }
     std::cout << "[Generator] Translating shaders from RomFS\n";
 
     // Look for shader files in RomFS/shader/ recursively
@@ -580,6 +679,10 @@ bool Generator::TranslateShaders() {
 }
 
 bool Generator::TranslateNvnCommands() {
+    if (options_.romfs_path.empty()) {
+        std::cout << "[Generator] No RomFS path; skipping NVN command translation\n";
+        return true;
+    }
     std::cout << "[Generator] Translating NVN command buffers from RomFS\n";
 
     // Look for NVN command buffer files in RomFS/nvn/
@@ -897,7 +1000,11 @@ bool Generator::WriteMainEntryPoint() {
     out << "    // Initialize CPU state\n";
     out << "    GuestContext ctx = {0};\n";
     out << "    sr_cpu_init(&ctx);\n";
-    out << "    ctx.pc = 0x15729FFED30ULL; // Main module entry point\n\n";
+    {
+        char entry_hex[32];
+        std::snprintf(entry_hex, sizeof(entry_hex), "0x%llXULL", static_cast<unsigned long long>(profile_.entry_point));
+        out << "    ctx.pc = " << entry_hex << "; // Main module entry point\n\n";
+    }
     out << "    // Call the main module entry function\n";
     out << "    // In a real implementation, this would be the actual entry point\n";
     out << "    printf(\"KRTDLRecomp execution would start here.\\n\");\n\n";
@@ -928,20 +1035,23 @@ bool Generator::WriteProvenance() {
     out << "build_timestamp = \"" << GetCurrentTimestamp() << "\"\n\n";
 
     out << "[game]\n";
-    out << "title_id = \"0100B6701432C000\"\n";
-    out << "title_name = \"Kirby's Return to Dream Land Deluxe\"\n";
-    out << "region = \"ALL\"\n\n";
+    out << "title_id = \"" << profile_.title_id << "\"\n";
+    out << "title_name = \"" << EscapeToml(profile_.title_name) << "\"\n";
+    out << "platform = \"" << profile_.PlatformName() << "\"\n";
+    out << "graphics = \"" << profile_.GraphicsName() << "\"\n";
+    out << "region = \"" << EscapeToml(profile_.region) << "\"\n";
+    out << "entry_point = \"0x" << std::hex << profile_.entry_point << std::dec << "\"\n\n";
 
     out << "[source]\n";
-    out << "exefs_path = \"" << options_.exefs_path << "\"\n";
-    out << "romfs_path = \"" << options_.romfs_path << "\"\n";
-    out << "keys_path = \"" << options_.keys_path << "\"\n\n";
+    out << "exefs_path = \"" << EscapeToml(options_.exefs_path) << "\"\n";
+    out << "romfs_path = \"" << EscapeToml(options_.romfs_path) << "\"\n";
+    out << "keys_path = \"" << EscapeToml(options_.keys_path) << "\"\n\n";
 
     out << "[modules]\n";
     for (const auto& module : modules_) {
         out << "[[modules]]\n";
-        out << "name = \"" << module.name << "\"\n";
-        out << "path = \"" << module.path << "\"\n";
+        out << "name = \"" << EscapeToml(module.name) << "\"\n";
+        out << "path = \"" << EscapeToml(module.path) << "\"\n";
         out << "is_main = " << (module.is_main ? "true" : "false") << "\n";
         out << "text_size = " << module.text_size << "\n";
         out << "rodata_size = " << module.rodata_size << "\n";

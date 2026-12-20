@@ -33,6 +33,8 @@ target_link_libraries(krdtl_gen_lib PRIVATE
     krdtl_nso
     krdtl_shader
     krdtl_kfl
+    krdtl_loader
+    nlohmann_json::nlohmann_json
     capstone::capstone_static
 )
 

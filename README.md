@@ -209,16 +209,42 @@ sudo apt-get update && sudo apt-get install -y \
 
 ### 1. Run the Generator
 ```bash
-# Auto-detect common paths
-./build/bin/krdtl_gen --auto
+# Generic game directory with ExeFS/ and RomFS/ (or an NSP/XCI package)
+./build/bin/krdtl_gen \
+    --game /path/to/game \
+    --profile profiles/krtdl.json \
+    --keys /path/to/prod.keys \
+    --out /path/to/output
 
-# Or specify paths manually
+# Or use already extracted ExeFS and RomFS directories
 ./build/bin/krdtl_gen \
     --exefs /path/to/ExeFS \
     --romfs /path/to/RomFS \
     --keys /path/to/prod.keys \
-    --output /path/to/output
+    --out /path/to/output
 ```
+
+### Game Profiles and Packages
+
+Each game is described by a JSON profile in `profiles/`. The generator uses
+the built-in KRTDL profile when `--profile` is not given.
+
+| Field | Description |
+| --- | --- |
+| `title_id` | 16 hex digit title id (required; must match `main.npdm` and the NCA) |
+| `title_name` | Display name written to provenance |
+| `platform` | `switch1` or `switch2` |
+| `region` | Region string (default `ALL`) |
+| `graphics` | `auto`, `maxwell` (NVN) or `ampere` (NVN2) |
+| `entry_point` | Main module entry point as hex string or number (required, non-zero) |
+| `modules` | ExeFS module names to translate; must include `main` |
+| `patches` | Optional string map for per-game settings |
+
+`--game` accepts a directory (`ExeFS/` + `RomFS/`, or a directory that
+contains `main`), an NSP (PFS0) file, or an XCI (HFS0) file. Packages must be
+your own dump and are unpacked with `--keys` (user-supplied `prod.keys`).
+Unpacked files go to `--extract <dir>` (default `<out>/extracted`). Keys and
+game files are never stored in this repository.
 
 ### 2. Build the Generated Code
 ```bash

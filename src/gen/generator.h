@@ -12,6 +12,9 @@
 #include <sstream>
 #include <fstream>
 
+#include "krdtl/game/game_loader.h"
+#include "krdtl/game/profile.h"
+
 namespace krdtl::gen {
 
 struct GeneratorOptions {
@@ -19,6 +22,9 @@ struct GeneratorOptions {
     std::string romfs_path;
     std::string keys_path;
     std::string output_dir;
+    std::string game_path;     // optional directory, NSP or XCI package
+    std::string profile_path;  // optional game profile JSON
+    std::string extract_dir;   // optional work directory for unpacked packages
     bool verbose = false;
 };
 
@@ -49,6 +55,8 @@ public:
     bool Run();
 
 private:
+    bool LoadProfile();
+    bool ResolveGameSource();
     bool ParseKeys();
     bool ExtractNsoModules();
     bool LoadKflModules();
@@ -72,6 +80,8 @@ private:
                                       const std::string& output_dir, size_t max_lines_per_file = 5000);
 
     GeneratorOptions options_;
+    game::GameProfile profile_;
+    game::LoadedGame loaded_game_;
     std::vector<NsoModule> modules_;
     bool keys_parsed_ = false;
 

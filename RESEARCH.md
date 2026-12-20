@@ -4,7 +4,7 @@
 
 ### 1.1 Game Overview
 
-Kirby's Return to Dream Land Deluxe (Title ID: **0100B6701432C000** / **A2JYA**) is a 2022 Nintendo Switch enhanced port of the 2011 Wii game "Kirby's Return to Dream Land" (also known as "Kirby's Adventure Wii"). Developed by HAL Laboratory.
+Kirby's Return to Dream Land Deluxe (Title ID: **01006B601380E000** / **A2JYA**) is a 2022 Nintendo Switch enhanced port of the 2011 Wii game "Kirby's Return to Dream Land" (also known as "Kirby's Adventure Wii"). Developed by HAL Laboratory.
 
 Verified Facts:
 
@@ -43,7 +43,7 @@ Verified (from REWiki, Switch-Ghidra-Guides):
 
 Verified (from GameTDB and Super Kirby Clash recompilation):
 
-- Title ID: **0100B6701432C000** (A2JYA)
+- Title ID: **01006B601380E000** (A2JYA)
 - Same engine family as Super Kirby Clash (Title ID: 01003FB00C5A8000)
 - Super Kirby Clash recompilation yields **~79,391 native functions** from 3 NSO modules
 - Dream Land Deluxe likely has similar module count but potentially more code due to single-player content
@@ -555,7 +555,7 @@ Critical Success Factors:
 - Focus on Super Kirby Clash as validation target first (simpler, already works)
 - Incremental validation at each milestone
 
-Recommended First Step: Fork xtamqispeak/KRTDLRecomp, rename to KRTDLRecomp, update Title ID to 0100B6701432C000, and validate NSO module parsing against user's dumped ExeFS. Target: parse NSO modules, count functions, verify module structure matches SKC pattern.
+Recommended First Step: Fork xtamqispeak/KRTDLRecomp, rename to KRTDLRecomp, update Title ID to 01006B601380E000, and validate NSO module parsing against user's dumped ExeFS. Target: parse NSO modules, count functions, verify module structure matches SKC pattern.
 
 Report generated: 2026-11-29 All sources cited inline; see research log for full URLs
 

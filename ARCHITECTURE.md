@@ -2,7 +2,7 @@
 
 ## Overview
 
-This document describes the technical architecture for the static recompilation of Kirby's Return to Dream Land Deluxe (Title ID: 0100B6701432C000) from Nintendo Switch (ARM64) to native Windows/Linux/macOS (x86-64/ARM64).
+This document describes the technical architecture for the static recompilation of Kirby's Return to Dream Land Deluxe (Title ID: 01006B601380E000) from Nintendo Switch (ARM64) to native Windows/Linux/macOS (x86-64/ARM64).
 
 The architecture is heavily based on **Super Kirby Clash Recomp** (xtamqispeak/KRTDLRecomp) which vendors **LASRecomp** (peiikai/LASRecomp), and incorporates **SwitchRecomp** (kaiyao7/SwitchRecomp) for the IR/codegen/numeric layer.
 
@@ -79,7 +79,7 @@ The architecture is heavily based on **Super Kirby Clash Recomp** (xtamqispeak/K
 **Process:**
 - Validate prod.keys format (AES-XTS keys for NCA decryption)
 - Parse NCA containers from ExeFS (if packed) or read NSO modules directly
-- Verify Title ID matches 0100B6701432C000
+- Verify Title ID matches 01006B601380E000
 - Verify Build ID against known good builds (future: allowlist)
 - Extract NSO modules: main, rtld, sdk, subsdk0, subsdk1, subsdk2, dynsys, dynaudio, dyngfx, dynnvn
 - Parse NSO headers: magic, version, offsets, sizes, BSS size, build ID

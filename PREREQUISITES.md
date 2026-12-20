@@ -122,7 +122,7 @@ MyKirbyDump/
 master_key_00 = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 master_key_01 = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
 ...
-title_key_0100B6701432C000 = CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
+title_key_01006B601380E000 = CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
 ...
 ```
 
@@ -162,7 +162,7 @@ Before building, verify:
 - [ ] `vulkaninfo` runs and shows Vulkan 1.3
 - [ ] Game dump: `exefs/main` exists and is ~20-50 MB
 - [ ] Game dump: `romfs/` has gfx/, map/, msg/, snd/ directories
-- [ ] `prod.keys` contains master_key_00, title_key for 0100B6701432C000
+- [ ] `prod.keys` contains master_key_00, title_key for 01006B601380E000
 
 ---
 

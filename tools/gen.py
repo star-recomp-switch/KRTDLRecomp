@@ -21,7 +21,7 @@ from tools.codegen import CodeGenerator
 from tools.shader_translator import ShaderTranslator
 
 __version__ = "0.1.0"
-__title_id__ = "0100B6701432C000"
+__title_id__ = "01006B601380E000"
 
 # Expected NSO modules for Kirby's Return to Dream Land Deluxe
 EXPECTED_MODULES = [

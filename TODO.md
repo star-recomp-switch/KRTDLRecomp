@@ -22,7 +22,7 @@
 - [ ] Add requirements-build.txt with pinned dependencies
 - [ ] Implement CLI argument parsing (exefs, romfs, keys, output)
 - [ ] Add input validation (prod.keys format, ExeFS structure, RomFS structure)
-- [ ] Implement Title ID verification (0100B6701432C000)
+- [ ] Implement Title ID verification (01006B601380E000)
 - [ ] Add build_info.json output
 
 ---

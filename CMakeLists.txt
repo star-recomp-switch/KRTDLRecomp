@@ -304,6 +304,9 @@ add_subdirectory(src/bfres)
 # Include KFL (Kirby's Return to Dream Land Deluxe) module loader (Milestone 8)
 add_subdirectory(src/kfl)
 
+# Include generic game-file loader and per-game profiles
+add_subdirectory(src/loader)
+
 # Include GUI frontend
 add_subdirectory(src/gui)
 
