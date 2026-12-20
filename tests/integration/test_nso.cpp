@@ -29,6 +29,13 @@ static std::string game_path_from_env(const char* name, const char* fallback) {
     return (value && value[0] != '\0') ? value : fallback;
 }
 
+static void write_le32(std::vector<uint8_t>& buffer, size_t offset, uint32_t value) {
+    buffer[offset + 0] = static_cast<uint8_t>(value & 0xFF);
+    buffer[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xFF);
+    buffer[offset + 2] = static_cast<uint8_t>((value >> 16) & 0xFF);
+    buffer[offset + 3] = static_cast<uint8_t>((value >> 24) & 0xFF);
+}
+
 // Test with the actual ExeFS/main from the game dump
 TEST(NsoParser, ParseMainNso) {
     const std::string exefs_main = game_path_from_env("KRTDL_EXEFS_PATH", "D:/switch/ExeFS1") + "/main";
@@ -135,6 +142,25 @@ TEST(NsoParser, ParseOtherExeFSModules) {
 
     EXPECT_GT(parsed_count, 0) << "No modules parsed successfully";
     std::cout << "Total modules parsed: " << parsed_count << "\n";
+}
+
+// The translator base address depends on each section's memory offset.
+TEST(NsoParser, PopulatesSectionVirtualOffsets) {
+    std::vector<uint8_t> buffer(0x100, 0);
+    std::memcpy(buffer.data(), "NSO0", 4);
+    write_le32(buffer, 0x10, 0x100);  // text file offset
+    write_le32(buffer, 0x14, 0x4000); // text memory offset
+    write_le32(buffer, 0x20, 0x100);  // rodata file offset
+    write_le32(buffer, 0x24, 0x8000); // rodata memory offset
+    write_le32(buffer, 0x30, 0x100);  // data file offset
+    write_le32(buffer, 0x34, 0xC000); // data memory offset
+
+    NsoParser parser;
+    auto module = parser.parse_buffer(buffer);
+    ASSERT_TRUE(module.has_value()) << parser.get_last_error();
+    EXPECT_EQ(module->sections[0].virtual_offset, 0x4000u);
+    EXPECT_EQ(module->sections[1].virtual_offset, 0x8000u);
+    EXPECT_EQ(module->sections[2].virtual_offset, 0xC000u);
 }
 
 // Test NSO header validation

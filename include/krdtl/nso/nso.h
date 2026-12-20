@@ -124,12 +124,12 @@ struct Relocation {
 
 // Section data
 struct Section {
-    SectionType type;
-    uint64_t file_offset;
-    uint64_t virtual_offset;  // Relative to module base
-    uint64_t size;
-    uint64_t compressed_size;
-    CompressionType compression;
+    SectionType type = SectionType::Text;
+    uint64_t file_offset = 0;
+    uint64_t virtual_offset = 0;  // Relative to module base
+    uint64_t size = 0;
+    uint64_t compressed_size = 0;
+    CompressionType compression = CompressionType::None;
     std::vector<uint8_t> data;
     std::vector<Relocation> relocations;
 };

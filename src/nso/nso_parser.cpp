@@ -273,6 +273,7 @@ bool NsoParser::read_section(std::span<const uint8_t> buffer,
                              uint32_t compressed_size,
                              Section& section, size_t& offset) {
     section.file_offset = info.offset;
+    section.virtual_offset = info.mem_offset;  // memory offset relative to module base
     section.size = info.dec_size;  // dec_size is the decompressed size
     section.compressed_size = compressed_size;
 
