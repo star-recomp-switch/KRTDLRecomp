@@ -5,7 +5,7 @@
       "blocks": [
         {
           "instructions": [
-            {"id": 3, "opcode": "CondBranch", "type": "Void", "operands": [{"id": 1, "kind": "constant", "type": "U32", "value": 1}, {"id": 4, "kind": "constant", "type": "U64", "value": 0}]}
+            {"id": 4, "opcode": "CondBranch", "type": "Void", "operands": [{"id": 1, "kind": "constant", "type": "U32", "value": 1}, {"id": 5, "kind": "constant", "type": "U64", "value": 0}, {"id": 3, "kind": "constant", "type": "U64", "value": 0}]}
           ]
         }
       ]

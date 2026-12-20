@@ -108,6 +108,46 @@ add_test(
 set_tests_properties(krdtl_loader_unit PROPERTIES TIMEOUT 120 LABELS "loader;unit")
 
 # -----------------------------------------------------------------------------
+# Test target: runtime guest memory mapping and function dispatch
+# -----------------------------------------------------------------------------
+add_executable(krdtl_runtime_tests
+    unit/test_runtime.cpp
+)
+
+target_include_directories(krdtl_runtime_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+
+target_link_libraries(krdtl_runtime_tests PRIVATE
+    krdtl_rt
+    krdtl_hle
+    krdtl_nso
+    OpenSSL::Crypto
+    GTest::gtest_main
+)
+
+target_compile_features(krdtl_runtime_tests PRIVATE cxx_std_20)
+
+# Add mingw64 C++ stdlib includes for clang
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MINGW64_CXX_INCLUDE_DIR)
+    target_include_directories(krdtl_runtime_tests SYSTEM PRIVATE
+        ${MINGW64_CXX_INCLUDE_DIR}
+        ${MINGW64_CXX_ARCH_INCLUDE_DIR}
+    )
+endif()
+
+add_test(
+    NAME krdtl_runtime_unit
+    COMMAND $<TARGET_FILE:krdtl_runtime_tests>
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+set_tests_properties(krdtl_runtime_unit PROPERTIES
+    TIMEOUT 120
+    LABELS "runtime;unit"
+    ENVIRONMENT "TMP=${CMAKE_CURRENT_BINARY_DIR};TEMP=${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+# -----------------------------------------------------------------------------
 # Test target 2: End-to-end integer instruction tests (DISABLED - Capstone version issues)
 # Runs SwitchRecomp's integer instruction tests against our full pipeline
 # (decode -> IR -> C -> compile -> execute -> verify)

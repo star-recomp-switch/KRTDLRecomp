@@ -5,11 +5,13 @@ Static recompilation research pipeline for Nintendo Switch software, targeting
 titles through game profiles.
 
 > **Status: early research pipeline.** The generator reads real game dumps and
-> NSP packages, decodes NSO code to IR, emits C, and translates shaders. It
-> does **not** produce a runnable game yet. The generated `main.c` is a
-> placeholder, the translation is not split into functions, and the runtime is
-> incomplete. See [Current limitations](#current-limitations) and
-> [Calling the real entry point](#calling-the-real-entry-point).
+> NSP packages, splits NSO `.text` into C functions, emits C11 that compiles and
+> links, and translates shaders. The generated host `main()` maps the main NSO
+> and a guest stack and calls the translated entry point. The game still does
+> not boot: many instructions are not decoded yet, and relocations, HLE
+> services and graphics are incomplete. See
+> [Current limitations](#current-limitations) and
+> [Running the generated entry point](#running-the-generated-entry-point).
 
 ## Legal — read first
 
@@ -37,8 +39,19 @@ policy.
   `subsdk0`).
 - Entry-point detection returns `0x7100000000` (main NSO `.text` memory offset
   is 0).
-- The generator completes and writes module C files, 30 shader SPIR-V files,
-  a registration header, provenance, and a placeholder `main.c`.
+- The generator splits each module's `.text` at offset 0 and every aligned
+  `BL` target: 16,215 functions for `main`, 31 for `rtld`, 9,565 for `sdk` and
+  4,197 for `subsdk0`. It writes 4 MB C chunks, 30 shader SPIR-V files, matching
+  module headers, a registration header, provenance, and a host `main.c`.
+- Each module gets its own guest load base: `main` is at `0x7100000000` and
+  each other module is placed at the next 2 MiB-aligned address after the
+  previous module's memory image. On KRTDL this gives `rtld` at `0x7101800000`,
+  `sdk` at `0x7101a00000` and `subsdk0` at `0x7102800000`. All 30,008
+  registered function addresses are unique.
+- All generated module C files pass a C11 syntax check. On Windows (MSYS2
+  UCRT64, clang) the complete generated output compiled and linked into an
+  executable. Running it maps the real `main` NSO at `0x7100000000` and calls
+  the translated entry function, then crashes early (see limitations).
 
 ### Components in this repository
 
@@ -50,12 +63,14 @@ policy.
 - **Entry-point detection** (`src/loader/nso_entry.cpp`): reads the NSO0 header
   and computes `load_base + .text memory offset`.
 - **Translator and code generator** (`src/gen`, `vendor/switchrecomp`):
-  AArch64 → typed IR → C11 using the vendored SwitchRecomp libraries. A single
-  `.text` buffer becomes one IR function (see limitations).
+  AArch64 → typed IR → C11 using the vendored SwitchRecomp libraries.
+  `Generator::ProcessModule` splits `.text` at offset 0 and aligned `BL`
+  targets and emits each slice as `fn_<module>_<hex>(GuestContext*)`.
 - **Shader tools** (`src/shader`): parses shader files and emits SPIR-V.
 - **Runtime pieces** (`src/rt`, `src/hle`, `src/nvn`, `src/bfres`, `src/kfl`,
-  `src/translator`): CPU state/helpers, HLE service skeleton, NVN command
-  buffer translation, BFRES texture parsing with ASTC decoding and BC7
+  `src/translator`): CPU state/helpers, guest memory mappings and main NSO
+  loader, function registry and call dispatch, HLE service skeleton, NVN
+  command buffer translation, BFRES texture parsing with ASTC decoding and BC7
   encoding, KFL module support, and a Capstone-based decoder.
 - **GUI target** (`src/gui`, `krdtl_gui`) and test suites (`tests/`).
 
@@ -218,12 +233,12 @@ Example `profiles/krtdl.json`:
 
 ```text
 <out>/
-  main.c                 placeholder host entry (sets ctx.pc, does not call code)
+  main.c                 host entry: registers functions, maps main NSO + stack, calls entry
   registration.h         generated function declarations and RegisterAllFunctions()
   provenance.toml        profile, source paths, entry point, counts; no key values
   <module>/
-    <module>.h           module header
-    0_<module>.c, 1_...  generated C from SwitchRecomp codegen
+    <module>.h           C/C++-safe module header (GuestContext* prototypes)
+    0_<module>.c, 1_...  generated C chunks (about 4 MB each)
   shaders/
     main_shader_0.spv    translated shaders (30 for KRTDL)
   pipeline_cache.bin     small placeholder file
@@ -233,55 +248,49 @@ Example `profiles/krtdl.json`:
     romfs/
 ```
 
-`provenance.toml` records the profile, entry point, module paths and counts,
-and the shader count. It stores the keys file path, not key material.
+`provenance.toml` records the profile, entry point, module paths, load bases,
+image sizes and counts, and the shader count. It stores the keys file path, not
+key material.
 
 ## Current limitations
 
 These limits were observed with the KRTDL NSP (`01006b601380e000`):
 
-1. **One function per module.** `Generator::ProcessModule` calls
-   `sr::translator::Translate` once on the entire `.text` section. That
-   translator creates exactly one IR function and one basic block and decodes
-   every 32-bit word linearly. It does no function discovery, symbol lookup,
-   prologue scan or jump-table analysis. Main's 17,870,576-byte `.text`
-   therefore becomes one 350+ MB C file with about 4.7 million labeled IR
-   instructions. `SplitAndWriteCCode` cannot split a single function and also
-   mistakes C prototypes in the codegen preamble for function starts.
+1. **Function discovery is basic.** Function starts are only offset 0 and
+   aligned, in-range `BL` targets; there is no symbol-table, export-table,
+   prologue or jump-table analysis. Each slice is still one basic block decoded
+   linearly, and code reachable only by indirect branches is not split.
 2. **Incomplete control flow and instruction coverage.** In the generated main
    module:
-   - `BL` becomes `sr_rt_call(ctx, target)`, which is currently a stub that
-     only updates `pc` and `x30` (about 179,000 call sites).
-   - `RET` becomes a plain `return;`.
-   - `CBZ`/`CBNZ` still emit placeholder `goto bb_0` / `goto bb_1` branches.
-   - About 825,000 instructions emit `/* unimplemented opcode */`
-     placeholders that do nothing.
-3. **Generated C does not match the headers or registration.** Codegen emits
-   `fn_<hex>(GuestContext* ctx)`, while the generator headers and
-   `registration.h` declare `fn_<module>_<hex>(SrCpuState* ctx)`.
-   `registration.h` is not included anywhere. All four modules are translated
-   with the same base address (`0x7100000000 + 0`), so their function addresses
-   collide. The generator does not emit a working `CMakeLists.txt` (a template
-   exists in `generated_CMakeLists.txt.template` but is not copied), and the
-   module C output would not build as-is.
-4. **`main.c` is a placeholder.** It initializes `GuestContext`, sets
-   `ctx.pc` to the detected entry point, prints a message and returns. It never
-   calls a translated function.
-5. **Runtime helpers are stubs.** `sr_rt_guest_to_host` returns `nullptr`,
-   `sr_cpu_execute` returns 0, `sr_rt_call` does not dispatch to generated
-   code, and `sr_rt_register_function` does nothing. Any generated load/store
-   would dereference a null pointer.
-6. **No image loading or relocations.** `NsoParser::read_relocations` is a
-   stub and the generator does not map NSO segments into guest memory or apply
-   relocations. NSO sections are parsed, not loaded.
-7. **Shader container parsing falls back.** On KRTDL, NVN shader container
+   - About 825,000 words emit `/* unimplemented opcode */` and do nothing.
+   - `BL` becomes `sr_rt_call(ctx, target)`, which dispatches through the
+     runtime function table when the target is registered. `RET` becomes a
+     plain `return;`.
+   - `B` and `B.cond` inside a function resolve to `glabel` targets; `CBZ` and
+     `CBNZ` test `ctx->x[rt]`. A `B` outside the slice becomes a call; a
+     conditional branch outside the slice becomes `Nop`.
+3. **Runtime maps only the main image; no relocations.** `sr_rt_map_nso_file`
+   maps `main`'s `.text`, `.rodata`, `.data` and `.bss` and `main.c` maps a
+   1 MiB guest stack. Other modules are not mapped, `NsoParser` relocations are
+   not applied, and `sr_rt_guest_to_host` returns `nullptr` for unmapped
+   addresses; generated loads/stores do not null-check the result.
+4. **The entry call runs but crashes early.** The generated executable maps the
+   real `main` NSO and invokes `fn_main_7100000000`, then segfaults because
+   the first entry instructions are unimplemented and the generated code
+   dereferences an unset register (guest address 0). No Horizon OS services
+   are reached; `sr_rt_handle_svc` handles only a small thread-SVC subset.
+5. **No generated build file.** The generator still does not emit a
+   `CMakeLists.txt` (a template exists in `generated_CMakeLists.txt.template`
+   but is not copied). The full compile and link check was run manually with
+   clang and `-DKRTDL_STATIC_LIB`.
+6. **Shader container parsing falls back.** On KRTDL, NVN shader container
    parsing failed for the 30 `.bfsha` files and the generator fell back to raw
    Maxwell bytecode before emitting SPIR-V. The output has not been validated
    in a renderer.
-8. **Real XCI untested.** NSP was tested with a real dump; XCI is covered only
+7. **Real XCI untested.** NSP was tested with a real dump; XCI is covered only
    by synthetic unit tests.
 
-## Calling the real entry point
+## Running the generated entry point
 
 The entry point for the main module is the start of its `.text` segment in
 guest memory:
@@ -290,50 +299,52 @@ guest memory:
 entry = load_base + main_nso.text_memory_offset
 ```
 
-SwitchRecomp's convention uses `load_base = 0x7100000000`; KRTDL's `.text`
-memory offset is 0, so the detected entry is `0x7100000000`. This value is now
-used in `provenance.toml` and `main.c`, but setting `ctx.pc` does not execute
-anything.
+SwitchRecomp's convention uses `load_base = 0x7100000000` for `main`; KRTDL's
+`.text` memory offset is 0, so the detected entry is `0x7100000000`.
 
-To actually call and run the real entry point, these pieces are needed:
+`Generator::AssignModuleLoadBases` reads each NSO header to get its memory
+image size. It places `main` at `0x7100000000` and places every other module,
+in profile order, at the next 2 MiB-aligned address after the previous
+module's image. `Generator::ProcessModule` then splits each module's `.text`
+at offset 0 and every aligned, in-range `BL` target. Each slice is translated
+with `base_address = module_load_base + slice_offset` and emitted as
+`fn_<module>_<hex>(GuestContext* ctx)` in about 4 MB chunk files. The module
+header and `registration.h` declare the same signatures, and `main.c` includes
+`registration.h`.
 
-1. **Function discovery and splitting.** Split `.text` into guest functions
-   using the entry point, `BL` targets, symbol/export tables (MOD0/dynamic),
-   and jump-table/vtable heuristics. Emit one C function per guest function
-   and keep a map from guest address to C function.
-2. **Correct call/return/branch lowering and dispatch.** Implement `BL`/`B`/
-   `B.cond`/`CBZ`/`CBNZ`/`RET`/`BR` semantics across functions. Make
-   `sr_rt_call` look up the target address in the function map and call the
-   generated function (preserving `x30`), and make `sr_rt_register_function`
-   populate the same map. Fix the generated names and signatures so headers,
-   `registration.h` and codegen output agree, then emit a buildable
-   `CMakeLists.txt` for the output.
-3. **Load the game image into guest memory.** Map the NSO `.text`, `.rodata`,
-   `.data` and `.bss` segments for `main` and the other modules at their load
-   addresses, resolve relocations (RELR/`R_AARCH64_RELATIVE`, `ABS64`,
-   `GLOB_DAT`, `JUMP_SLOT`), and back `SrMemory` with real memory.
-   `vendor/switchrecomp/src/runtime/nso.cpp` (`LoadNso`,
-   `LoadModuleSystem`) already shows a reference layout that places modules
-   2 MiB apart below 2^39 and applies these relocations. Implement
-   `sr_rt_guest_to_host` against this memory map.
-4. **Set up the CPU and invoke the entry.** Initialize the CPU state, allocate
-   a guest stack and set `sp`, set `pc` to the entry and load any entry
-   argument registers. `sr_cpu_execute` (or the generated `main.c`) should
-   look up the entry address in the function map and call it.
-5. **Complete instruction coverage.** Replace the unimplemented opcode
-   placeholders with real decoding and lowering so the CPU path does not
-   silently skip instructions.
-6. **Implement Horizon OS services needed at startup.** The game entry calls
+The generated host `main()`:
+
+1. calls `RegisterAllFunctions()` to populate the runtime function table;
+2. calls `sr_rt_map_nso_file(argv[1], KRTDL_MAIN_LOAD_BASE, &entry)`; the
+   argument can be an ExeFS directory (it tries `main`, `ExeFS/main`,
+   `exefs/main`) or the `main` NSO path, and the call maps `.text`, `.rodata`,
+   `.data` and `.bss`;
+3. maps a 1 MiB guest stack at `0x7F00000000`, initializes `GuestContext`,
+   sets `sp` to the top of the stack and `pc` to `entry`;
+4. calls the generated entry function `fn_main_7100000000(&ctx)` directly.
+
+On a real KRTDL dump the linked output prints the mapped address and entry,
+enters `fn_main_7100000000`, and then crashes on an unmapped access caused by
+unimplemented opcodes in the first entry instructions. Remaining steps:
+
+1. **Improve function discovery and control flow.** Use symbol/export tables
+   (MOD0/dynamic), jump tables and prologues, and build real basic blocks per
+   function.
+2. **Complete instruction coverage.** Replace the unimplemented opcode
+   placeholders with real decoding and lowering, and null-check guest memory
+   accesses.
+3. **Map all modules and apply relocations.** `rtld`, `sdk` and `subsdk0`
+   already have load bases; map their segments at those bases and apply
+   RELR/`R_AARCH64_RELATIVE`, `ABS64`, `GLOB_DAT` and `JUMP_SLOT` relocations
+   (see `vendor/switchrecomp/src/runtime/nso.cpp` for a reference layout).
+4. **Implement Horizon OS services needed at startup.** The game entry calls
    SDK initialization, SVCs, filesystem/RomFS access, threads and graphics
    setup early. The HLE layer, NVN commands, Vulkan backend, audio and input
    services must be wired and far more complete before the game can boot.
    `sr_rt_handle_svc` currently handles only a small thread-SVC subset.
-7. **Verify in small steps.** First call the entry with a minimal memory map
-   and trace until the first SVC or HLE call, then bring up one service and
-   one function at a time. SwitchRecomp's own end-to-end tests show the
-   expected pattern: translate individual functions, compile with a real
-   compiler, call the generated function from a small host `main()`, and
-   check registers/memory.
+5. **Emit a build file.** Copy and adapt `generated_CMakeLists.txt.template` so
+   the generated output (including `main.c`) builds without manual clang
+   commands. On Windows static builds, define `KRTDL_STATIC_LIB`.
 
 ## Repository layout
 

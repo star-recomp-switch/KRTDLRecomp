@@ -120,6 +120,14 @@ KRTDL_API void sr_v_store16(const void* v_reg, float* dst); // Store 4 floats (1
 using GuestContext = kr::SrCpuState;
 using SrMemory = kr::SrMemory;
 
+// C API declarations usable from C++ translation units as well.
+extern "C" {
+KRTDL_API void sr_rt_register_function(uint64_t guest_addr, void (*fn)(GuestContext*));
+KRTDL_API bool sr_guest_memory_map(uint64_t guest_base, void* host, uint64_t size, int writable);
+KRTDL_API void sr_guest_memory_clear(void);
+KRTDL_API bool sr_rt_map_nso_file(const char* path, uint64_t load_base, uint64_t* entry_out);
+}
+
 #endif // __cplusplus
 
 // ============================================================================
@@ -184,6 +192,9 @@ KRTDL_API void sr_rt_call(GuestContext* ctx, uint64_t target);
 KRTDL_API void sr_rt_handle_svc(GuestContext* ctx, uint32_t svc_id);
 KRTDL_API void sr_rt_register_function(uint64_t guest_addr, void (*fn)(GuestContext*));
 KRTDL_API void* sr_rt_guest_to_host(GuestContext* ctx, uint64_t addr, uint64_t size, int write);
+KRTDL_API bool sr_guest_memory_map(uint64_t guest_base, void* host, uint64_t size, int writable);
+KRTDL_API void sr_guest_memory_clear(void);
+KRTDL_API bool sr_rt_map_nso_file(const char* path, uint64_t load_base, uint64_t* entry_out);
 
 // Vector/SIMD helper functions (global namespace for generated code)
 KRTDL_API float sr_v_get_s(const void* v_reg);

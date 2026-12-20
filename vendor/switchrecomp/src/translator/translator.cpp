@@ -340,11 +340,12 @@ bool DecodeCbz(u32 word, u64 guest_addr, ConstantCache& cache, BasicBlock* bb) {
     u32 imm19 = ExtractBits(word, 23, 5);
     s64 offset = static_cast<s64>(SignExtend(static_cast<u64>(imm19) << 2, 21));
     u64 target = static_cast<u64>(static_cast<s64>(guest_addr) + offset);
-    // Condition code 0 = EQ (CBZ branches when zero)
+    // Condition code 0 = CBZ (branches when Rt is zero); third operand is Rt.
     bb->Append(cache.builder->CreateInstruction(
         Opcode::CondBranch, Type::Void(),
-        {cache.Imm(0u),  // EQ condition
-         cache.builder->CreateConstant(target, Type::U64())}));
+        {cache.Imm(0u),
+         cache.builder->CreateConstant(target, Type::U64()),
+         cache.Reg(rt)}));
     return true;
 }
 
@@ -356,11 +357,12 @@ bool DecodeCbnz(u32 word, u64 guest_addr, ConstantCache& cache, BasicBlock* bb) 
     u32 imm19 = ExtractBits(word, 23, 5);
     s64 offset = static_cast<s64>(SignExtend(static_cast<u64>(imm19) << 2, 21));
     u64 target = static_cast<u64>(static_cast<s64>(guest_addr) + offset);
-    // Condition code 1 = NE (CBNZ branches when non-zero)
+    // Condition code 1 = CBNZ (branches when Rt is non-zero); third operand is Rt.
     bb->Append(cache.builder->CreateInstruction(
         Opcode::CondBranch, Type::Void(),
-        {cache.Imm(1u),  // NE condition
-         cache.builder->CreateConstant(target, Type::U64())}));
+        {cache.Imm(1u),
+         cache.builder->CreateConstant(target, Type::U64()),
+         cache.Reg(rt)}));
     return true;
 }
 
@@ -1156,10 +1158,19 @@ common::Result<std::unique_ptr<ir::Module>> Translate(
         }
     }
 
-    // RC-FP-002: resolve B.cond targets. The B.cond form is a CondBranch with
-    // exactly 2 operands: op0 = U32 condition code, op1 = U64 target guest
-    // address. Replace op1 with the ordinal of the first IR instruction of the
-    // target guest word, so codegen can emit "goto glabel<ordinal>".
+    // Resolve branch targets that land inside this translation unit to the
+    // ordinal of the first IR instruction of the target guest word, so codegen
+    // can emit "goto glabel<ordinal>". Targets outside the unit cannot be
+    // jumped to locally: an unconditional Branch (tail jump) becomes a Call
+    // and a conditional branch outside the slice is dropped.
+    const u64 code_size = static_cast<u64>(code.size());
+    auto target_word_index = [&](u64 addr, u64& index) -> bool {
+        if (addr < options.base_address) return false;
+        const u64 rel = addr - options.base_address;
+        if (rel >= code_size || (rel % 4u) != 0u) return false;
+        index = rel / 4u;
+        return index < word_first_ir.size();
+    };
     for (Instruction* instr : bb->instructions()) {
         // RC-FIX-002: unconditional B is Branch with one U64 target operand.
         if (instr->opcode() == Opcode::Branch) {
@@ -1167,23 +1178,30 @@ common::Result<std::unique_ptr<ir::Module>> Translate(
             if (ops.size() != 1) continue;
             auto* tgt_c = dynamic_cast<Constant*>(ops[0]);
             if (!tgt_c || tgt_c->type().id != TypeId::U64) continue;
-            u64 target_word =
-                (tgt_c->value() - options.base_address) / 4u;
-            size_t ir_ordinal = word_first_ir[target_word];
+            u64 target_word = 0;
+            if (!target_word_index(tgt_c->value(), target_word)) {
+                instr->set_opcode(Opcode::Call);
+                continue;
+            }
+            size_t ir_ordinal = word_first_ir[static_cast<size_t>(target_word)];
             ops[0] = builder->CreateConstant(static_cast<u64>(ir_ordinal),
                                              Type::U64());
             continue;
         }
         if (instr->opcode() != Opcode::CondBranch) continue;
         auto& ops = instr->operands();
-        if (ops.size() != 2) continue;
+        if (ops.size() != 2 && ops.size() != 3) continue;
         auto* cond_c = dynamic_cast<Constant*>(ops[0]);
         auto* tgt_c = dynamic_cast<Constant*>(ops[1]);
         if (!cond_c || !tgt_c) continue;
         if (cond_c->type().id != TypeId::U32) continue;
-        u64 target_word =
-            (tgt_c->value() - options.base_address) / 4u;
-        size_t ir_ordinal = word_first_ir[target_word];
+        u64 target_word = 0;
+        if (!target_word_index(tgt_c->value(), target_word)) {
+            instr->set_opcode(Opcode::Nop);
+            instr->set_operands({});
+            continue;
+        }
+        size_t ir_ordinal = word_first_ir[static_cast<size_t>(target_word)];
         ops[1] = builder->CreateConstant(static_cast<u64>(ir_ordinal),
                                          Type::U64());
     }
@@ -1191,6 +1209,11 @@ common::Result<std::unique_ptr<ir::Module>> Translate(
     Module* raw = module.get();
     BuilderStore()[raw] = std::move(builder);
     return module;
+}
+
+void ReleaseModuleBuilder(ir::Module* module) {
+    if (module == nullptr) return;
+    BuilderStore().erase(module);
 }
 
 } // namespace sr::translator

@@ -370,6 +370,7 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
     const auto& ops = i->operands();
     const ir::Value* op0 = ops.size() > 0 ? ops[0] : nullptr;
     const ir::Value* op1 = ops.size() > 1 ? ops[1] : nullptr;
+    const ir::Value* op2 = ops.size() > 2 ? ops[2] : nullptr;
 
     u64 rd = RegIndex(op0);
 
@@ -706,15 +707,37 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             return;
         }
         case Opcode::CondBranch: {
-            // RC-FP-002: B.cond form has 2 operands — op0 = U32 condition
-            // code, op1 = U64 target IR ordinal. Emit a NZCV test with a
-            // forward goto; false falls through, matching ARM semantics.
+            // B.cond form has 2 operands — op0 = U32 condition code,
+            // op1 = U64 target IR ordinal. Emit a NZCV test with a forward
+            // goto; false falls through, matching ARM semantics.
             const auto* cc = dynamic_cast<const ir::Constant*>(op0);
-            if (ops.size() == 2 && cc &&
+            if ((ops.size() == 2 || ops.size() == 3) && cc &&
                 cc->type().id == ir::TypeId::U32) {
                 u64 target = 0;
                 if (auto* tc = dynamic_cast<const ir::Constant*>(op1))
                     target = tc->value();
+                if (ops.size() == 3) {
+                    // CBZ (cond 0) / CBNZ (cond 1): op2 = Rt register index.
+                    u64 rt = 31;
+                    if (auto* rc = dynamic_cast<const ir::Constant*>(op2))
+                        rt = rc->value();
+                    const bool branch_if_zero = cc->value() == 0u;
+                    if (rt >= 31u) {
+                        if (branch_if_zero) {
+                            out.append("goto glabel");
+                            AppendDec(out, target);
+                            out.push_back(';');
+                        }
+                    } else {
+                        out.append("if (ctx->x[");
+                        AppendDec(out, rt);
+                        out.append(branch_if_zero ? "] == 0) goto glabel"
+                                                 : "] != 0) goto glabel");
+                        AppendDec(out, target);
+                        out.push_back(';');
+                    }
+                    return;
+                }
                 out.append("if (");
                 AppendCondExpr(cc->value(), out);
                 out.append(") goto glabel");
@@ -722,7 +745,7 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
                 out.append(";");
                 return;
             }
-            // Other forms (CBZ/CBNZ, hand-built IR): existing placeholder.
+            // Other forms (hand-built IR): existing placeholder.
             u64 cond = RegIndex(op0);
             out.append("if (ctx->x["); AppendDec(out, cond);
             out.append("]) goto bb_1; else goto bb_0;");
@@ -897,49 +920,55 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
 } // namespace
 
 common::Result<std::string> GenerateC(const ir::Module& module,
-                                      const CodegenOptions& /*options*/) {
+                                      const CodegenOptions& options) {
     // RC-PIPE-006: use a single std::string with reserve instead of
     // std::ostringstream. The header is ~700 bytes; per-function body grows
     // roughly with instruction count, so reserve a conservative amount.
     std::string out;
     out.reserve(2048);
 
-    out.append("#include <stdint.h>\n");
-    // RC-FIX-002: isnan() for the FCVTZS saturation clamp.
-    out.append("#include <math.h>\n\n");
-    out.append("#ifdef __cplusplus\n");
-    out.append("#include \"switchrecomp/runtime/runtime.h\"\n");
-    out.append("using sr::runtime::GuestContext;\n");
-    out.append("#else\n");
-    // Fallback pure-C path: pull in sr_vreg + the sr_v_* accessors so the same
-    // emitted lines work as C11. Resolved via the -I include dir on the host
-    // compile command (same route runtime.h is found on the C++ path).
-    out.append("#include \"switchrecomp/runtime/vreg.h\"\n");
-    out.append("typedef struct GuestContext {\n");
-    out.append("    uint64_t x[31];\n");
-    out.append("    uint64_t sp;\n");
-    out.append("    uint64_t pc;\n");
-    out.append("    uint32_t nzcv;\n");
-    out.append("    sr_vreg v[32];\n");
-    out.append("    uint32_t fpcr;\n");
-    out.append("    uint32_t fpsr;\n");
-    out.append("    uint64_t shared_counter;\n");
-    out.append("    uint64_t thread_handle;\n");
-    out.append("} GuestContext;\n");
-    out.append("#endif\n\n");
-    out.append("#ifdef __cplusplus\n");
-    out.append("extern \"C\" {\n");
-    out.append("#endif\n");
-    out.append("void* sr_rt_guest_to_host(GuestContext* ctx, uint64_t addr, uint64_t size, int write);\n");
-    out.append("void  sr_rt_call(GuestContext* ctx, uint64_t target);\n");
-    out.append("void  sr_rt_handle_svc(GuestContext* ctx, uint32_t svc_id);\n");
-    out.append("void  sr_rt_register_function(uint64_t guest_addr, void(*fn)(GuestContext*));\n");
-    out.append("#ifdef __cplusplus\n");
-    out.append("}\n");
-    out.append("#endif\n\n");
+    if (options.emit_preamble) {
+        out.append("#include <stdint.h>\n");
+        // RC-FIX-002: isnan() for the FCVTZS saturation clamp.
+        out.append("#include <math.h>\n\n");
+        out.append("#ifdef __cplusplus\n");
+        out.append("#include \"switchrecomp/runtime/runtime.h\"\n");
+        out.append("using sr::runtime::GuestContext;\n");
+        out.append("#else\n");
+        // Fallback pure-C path: pull in sr_vreg + the sr_v_* accessors so the same
+        // emitted lines work as C11. Resolved via the -I include dir on the host
+        // compile command (same route runtime.h is found on the C++ path).
+        out.append("#include \"switchrecomp/runtime/vreg.h\"\n");
+        out.append("typedef struct GuestContext {\n");
+        out.append("    uint64_t x[31];\n");
+        out.append("    uint64_t sp;\n");
+        out.append("    uint64_t pc;\n");
+        out.append("    uint32_t nzcv;\n");
+        out.append("    sr_vreg v[32];\n");
+        out.append("    uint32_t fpcr;\n");
+        out.append("    uint32_t fpsr;\n");
+        out.append("    uint64_t shared_counter;\n");
+        out.append("    uint64_t thread_handle;\n");
+        out.append("} GuestContext;\n");
+        out.append("#endif\n\n");
+        out.append("#ifdef __cplusplus\n");
+        out.append("extern \"C\" {\n");
+        out.append("#endif\n");
+        out.append("void* sr_rt_guest_to_host(GuestContext* ctx, uint64_t addr, uint64_t size, int write);\n");
+        out.append("void  sr_rt_call(GuestContext* ctx, uint64_t target);\n");
+        out.append("void  sr_rt_handle_svc(GuestContext* ctx, uint32_t svc_id);\n");
+        out.append("void  sr_rt_register_function(uint64_t guest_addr, void(*fn)(GuestContext*));\n");
+        out.append("#ifdef __cplusplus\n");
+        out.append("}\n");
+        out.append("#endif\n\n");
+    }
 
     for (const ir::Function* fn : module.functions()) {
         out.append("void fn_");
+        if (options.prefix_module_name && !options.module_name.empty()) {
+            out.append(options.module_name);
+            out.push_back('_');
+        }
         AppendHex(out, fn->guest_address());
         out.append("(GuestContext* ctx) {\n");
 

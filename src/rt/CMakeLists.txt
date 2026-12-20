@@ -7,6 +7,7 @@ add_library(krdtl_rt STATIC)
 
 target_sources(krdtl_rt PRIVATE
     runtime.cpp
+    guest_image.cpp
     memory.cpp
     threading.cpp
     svc_thread.cpp
@@ -20,6 +21,7 @@ target_include_directories(krdtl_rt PUBLIC
 
 target_link_libraries(krdtl_rt PUBLIC
     krdtl_codegen
+    krdtl_nso
     sr_runtime
     sr_common
     ${SDL_LIBRARY}

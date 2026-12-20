@@ -49,6 +49,80 @@ std::string EscapeToml(const std::string& value) {
     return out;
 }
 
+std::string ModuleFunctionName(const std::string& module_name, uint64_t guest_addr) {
+    char addr_hex[32];
+    std::snprintf(addr_hex, sizeof(addr_hex), "%llx",
+                  static_cast<unsigned long long>(guest_addr));
+    std::string name = "fn_";
+    if (!module_name.empty()) {
+        name += module_name;
+        name.push_back('_');
+    }
+    name += addr_hex;
+    return name;
+}
+
+uint32_t ReadLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+// Read only the NSO0 header to compute the memory image extent without
+// decompressing the sections. Layout matches NsoParser and the SwitchRecomp
+// NSO loader: section headers at 0x10, BSS size at 0x3C.
+bool ReadNsoImageSize(const std::string& path, uint64_t& image_size,
+                      std::string& error) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        error = "failed to open NSO: " + path;
+        return false;
+    }
+    uint8_t header[0x100];
+    const size_t got = std::fread(header, 1, sizeof(header), f);
+    std::fclose(f);
+    if (got != sizeof(header)) {
+        error = "NSO header is too small: " + path;
+        return false;
+    }
+    if (std::memcmp(header, "NSO0", 4) != 0) {
+        error = "invalid NSO magic: " + path;
+        return false;
+    }
+    if (ReadLe32(header + 4) != 0) {
+        error = "unsupported NSO version: " + path;
+        return false;
+    }
+
+    uint64_t end = 0;
+    uint64_t data_end = 0;
+    for (int i = 0; i < 3; ++i) {
+        const uint8_t* info = header + 0x10 + i * 0x10;
+        const uint64_t mem_offset = ReadLe32(info + 4);
+        const uint64_t dec_size = ReadLe32(info + 8);
+        if (dec_size > UINT64_MAX - mem_offset) {
+            error = "NSO section extent overflow: " + path;
+            return false;
+        }
+        const uint64_t seg_end = mem_offset + dec_size;
+        end = std::max(end, seg_end);
+        if (i == 2) data_end = seg_end;
+    }
+    const uint64_t bss_size = ReadLe32(header + 0x3C);
+    if (bss_size > UINT64_MAX - data_end) {
+        error = "NSO BSS extent overflow: " + path;
+        return false;
+    }
+    end = std::max(end, data_end + bss_size);
+    if (end == 0) {
+        error = "NSO has an empty memory image: " + path;
+        return false;
+    }
+    image_size = end;
+    return true;
+}
+
 } // namespace
 
 Generator::Generator(const GeneratorOptions& options)
@@ -421,6 +495,10 @@ bool Generator::ExtractNsoModules() {
         return false;
     }
 
+    if (!AssignModuleLoadBases()) {
+        return false;
+    }
+
     if (profile_.entry_point == 0) {
         const NsoModule* main_module = nullptr;
         for (const auto& module : modules_) {
@@ -446,6 +524,59 @@ bool Generator::ExtractNsoModules() {
                   << std::dec << "\n";
     }
 
+    return true;
+}
+
+bool Generator::AssignModuleLoadBases() {
+    if (modules_.empty()) return false;
+
+    // Keep main at the standard base and place every other module above it,
+    // in profile order, at the next 2 MiB-aligned address after the previous
+    // module's memory image. This matches the SwitchRecomp module layout and
+    // keeps every module's function addresses distinct.
+    constexpr uint64_t kModuleAlignment = 0x200000ULL;  // 2 MiB
+    constexpr uint64_t kModuleAddressLimit = 1ULL << 39;
+
+    std::vector<size_t> order;
+    for (size_t i = 0; i < modules_.size(); ++i) {
+        if (modules_[i].is_main) {
+            order.push_back(i);
+            break;
+        }
+    }
+    if (order.empty()) {
+        std::cerr << "[Generator] Cannot assign load bases: main module missing\n";
+        return false;
+    }
+    for (size_t i = 0; i < modules_.size(); ++i) {
+        if (!modules_[i].is_main) order.push_back(i);
+    }
+
+    uint64_t next_base = game::kNsoDefaultLoadBase;
+    for (size_t index : order) {
+        NsoModule& module = modules_[index];
+        uint64_t image_size = 0;
+        std::string error;
+        if (!ReadNsoImageSize(module.path, image_size, error)) {
+            std::cerr << "[Generator] Failed to size module " << module.name
+                      << ": " << error << "\n";
+            return false;
+        }
+        const uint64_t aligned =
+            (next_base + kModuleAlignment - 1) & ~(kModuleAlignment - 1);
+        if (aligned < next_base || aligned >= kModuleAddressLimit ||
+            image_size > kModuleAddressLimit - aligned) {
+            std::cerr << "[Generator] Module layout exceeds 2^39: "
+                      << module.name << "\n";
+            return false;
+        }
+        module.load_base = aligned;
+        module.image_size = image_size;
+        std::cout << "[Generator] Module " << module.name << " load base: 0x"
+                  << std::hex << aligned << std::dec
+                  << " (image size " << image_size << " bytes)\n";
+        next_base = aligned + image_size;
+    }
     return true;
 }
 
@@ -517,89 +648,165 @@ bool Generator::ProcessModule(const NsoModule& module) {
 
     std::cout << "[Generator] Found .text section: " << text_section->data.size() << " bytes\n";
 
-    // Translate AArch64 code to IR using SwitchRecomp translator
-    sr::translator::TranslateOptions translate_opts;
-    translate_opts.base_address = krdtl::nso::DEFAULT_NSO_BASE_ADDRESS + text_section->virtual_offset;
-    translate_opts.strict_decode = false;  // Emit Undefined for unimplemented opcodes
+    const uint8_t* text_data = text_section->data.data();
+    const size_t text_size = text_section->data.size();
+    const uint64_t module_base = module.load_base != 0
+        ? module.load_base : krdtl::nso::DEFAULT_NSO_BASE_ADDRESS;
+    const uint64_t text_base = module_base + text_section->virtual_offset;
+    const size_t num_words = text_size / 4u;
 
-    // Use the SwitchRecomp translator (the one in vendor/switchrecomp)
-    std::cerr << "[Generator] Calling translator with " << text_section->data.size() << " bytes\n";
-    std::cerr.flush();
-    auto ir_module = sr::translator::Translate(
-        sr::common::span<const uint8_t>(text_section->data.data(), text_section->data.size()),
-        translate_opts
-    );
-    std::cerr << "[Generator] Translator returned\n";
-    std::cerr.flush();
-
-    if (!ir_module) {
-        std::cerr << "[Generator] IR translation failed\n";
-        return false;
-    }
-
-    std::cout << "[Generator] Translated to IR: " << ir_module.value()->functions().size() << " functions\n";
-
-    // Store function addresses and names for registration
-    NsoModule& mutable_module = const_cast<NsoModule&>(module);
-    for (const sr::ir::Function* fn : ir_module.value()->functions()) {
-        uint64_t guest_addr = fn->guest_address();
-        std::string fn_name = "fn_";
-        if (!module.name.empty()) {
-            fn_name += module.name + "_";
+    // Split .text into functions: offset 0 plus every aligned BL target inside
+    // .text. Each slice is translated as one function at its guest address.
+    std::vector<uint32_t> function_starts;
+    function_starts.push_back(0);
+    for (size_t i = 0; i < num_words; ++i) {
+        const uint8_t* p = text_data + i * 4u;
+        const uint32_t word = static_cast<uint32_t>(p[0]) |
+                              (static_cast<uint32_t>(p[1]) << 8) |
+                              (static_cast<uint32_t>(p[2]) << 16) |
+                              (static_cast<uint32_t>(p[3]) << 24);
+        if ((word & 0xFC000000u) != 0x94000000u) continue;  // BL
+        int32_t imm26 = static_cast<int32_t>(word & 0x03FFFFFFu);
+        if (imm26 & 0x02000000) imm26 |= static_cast<int32_t>(0xFC000000u);
+        const int64_t target = static_cast<int64_t>(i) * 4 +
+                               static_cast<int64_t>(imm26) * 4;
+        if (target > 0 && target < static_cast<int64_t>(text_size) &&
+            (target % 4) == 0) {
+            function_starts.push_back(static_cast<uint32_t>(target));
         }
-        // Convert guest address to hex string
-        char addr_hex[32];
-        snprintf(addr_hex, sizeof(addr_hex), "%llx", static_cast<unsigned long long>(guest_addr));
-        fn_name += addr_hex;
-        mutable_module.functions.emplace_back(guest_addr, fn_name);
     }
+    std::sort(function_starts.begin(), function_starts.end());
+    function_starts.erase(
+        std::unique(function_starts.begin(), function_starts.end()),
+        function_starts.end());
 
-    // Generate C code from IR using SwitchRecomp codegen
-    sr::codegen::CodegenOptions codegen_opts;
-    codegen_opts.module_name = module.name;
-    codegen_opts.emit_comments = true;
-
-    auto c_code = sr::codegen::GenerateC(*ir_module.value(), codegen_opts);
-    if (!c_code) {
-        std::cerr << "[Generator] C code generation failed\n";
-        return false;
-    }
-
-    // Write C code to output directory using C-style operations
     std::string output_subdir = options_.output_dir + "/" + module.name;
-
-    // Create directory using system command (Windows mkdir)
     std::string mkdir_cmd = "mkdir \"" + output_subdir + "\" 2>nul";
     system(mkdir_cmd.c_str());
 
-    // Split C code into multiple files for better compilation performance
-    // Split by functions to avoid huge single files
-    const size_t MAX_LINES_PER_FILE = 5000;  // ~5000 lines per file
-    SplitAndWriteCCode(c_code.value(), module.name, output_subdir, MAX_LINES_PER_FILE);
+    NsoModule& mutable_module = const_cast<NsoModule&>(module);
+    mutable_module.functions.clear();
+    mutable_module.text_size = text_section->data.size();
+    if (const auto* rodata_section =
+            nso.get_section(krdtl::nso::SectionType::Rodata)) {
+        mutable_module.rodata_size = rodata_section->data.size();
+    }
+    if (const auto* data_section =
+            nso.get_section(krdtl::nso::SectionType::Data)) {
+        mutable_module.data_size = data_section->data.size();
+    }
+
+    constexpr size_t kMaxChunkBytes = 4u * 1024u * 1024u;
+    size_t chunk_index = 0;
+    size_t chunk_bytes = 0;
+    std::ofstream chunk_out;
+
+    auto open_chunk = [&]() -> bool {
+        if (chunk_out.is_open()) chunk_out.close();
+        const std::string chunk_path = output_subdir + "/" +
+            std::to_string(chunk_index) + "_" + module.name + ".c";
+        chunk_out.open(chunk_path.c_str(), std::ios::binary | std::ios::trunc);
+        if (!chunk_out) return false;
+        chunk_out << "// Auto-generated C for module " << module.name
+                  << " (chunk " << chunk_index << ")\n";
+        chunk_out << "#include <stdint.h>\n";
+        chunk_out << "#include <math.h>\n";
+        chunk_out << "#include \"krdtl/runtime.h\"\n";
+        chunk_out << "#include \"" << module.name << ".h\"\n\n";
+        ++chunk_index;
+        chunk_bytes = 0;
+        return true;
+    };
+
+    if (!open_chunk()) {
+        std::cerr << "[Generator] Failed to open C output for module: "
+                  << module.name << "\n";
+        return false;
+    }
+
+    size_t function_count = 0;
+    for (size_t i = 0; i < function_starts.size(); ++i) {
+        const uint32_t start = function_starts[i];
+        const uint32_t end = (i + 1 < function_starts.size())
+            ? function_starts[i + 1]
+            : static_cast<uint32_t>(num_words * 4u);
+        if (end <= start) continue;
+
+        const uint64_t guest_addr = text_base + start;
+        sr::translator::TranslateOptions translate_opts;
+        translate_opts.base_address = guest_addr;
+        translate_opts.strict_decode = false;
+
+        auto ir_module = sr::translator::Translate(
+            sr::common::span<const uint8_t>(text_data + start, end - start),
+            translate_opts);
+        if (!ir_module) {
+            std::cerr << "[Generator] IR translation failed for module "
+                      << module.name << " function 0x" << std::hex
+                      << guest_addr << std::dec << "\n";
+            return false;
+        }
+
+        sr::codegen::CodegenOptions codegen_opts;
+        codegen_opts.module_name = module.name;
+        codegen_opts.emit_comments = true;
+        codegen_opts.emit_preamble = false;
+        codegen_opts.prefix_module_name = true;
+
+        auto c_code = sr::codegen::GenerateC(*ir_module.value(), codegen_opts);
+        sr::translator::ReleaseModuleBuilder(ir_module.value().get());
+        if (!c_code) {
+            std::cerr << "[Generator] C code generation failed for module "
+                      << module.name << " function 0x" << std::hex
+                      << guest_addr << std::dec << "\n";
+            return false;
+        }
+
+        std::string function_code = c_code.value();
+        function_code.push_back('\n');
+        if (chunk_bytes > 0 &&
+            chunk_bytes + function_code.size() > kMaxChunkBytes) {
+            if (!open_chunk()) {
+                std::cerr << "[Generator] Failed to open next C chunk for module: "
+                          << module.name << "\n";
+                return false;
+            }
+        }
+        chunk_out << function_code;
+        chunk_bytes += function_code.size();
+
+        const std::string fn_name = ModuleFunctionName(module.name, guest_addr);
+        mutable_module.functions.emplace_back(guest_addr, fn_name);
+        ++function_count;
+    }
+    if (chunk_out.is_open()) chunk_out.close();
+
+    std::cout << "[Generator] Split .text into " << function_count
+              << " functions across " << chunk_index << " C file(s) for module: "
+              << module.name << "\n";
 
     // Write module header
     std::string header_path = output_subdir + "/" + module.name + ".h";
     std::ofstream header_out(header_path.c_str());
-    if (header_out) {
-        header_out << "// Module header for " << module.name << "\n";
-        header_out << "// Auto-generated by KRTDLRecomp Generator\n\n";
-        header_out << "#pragma once\n\n";
-        header_out << "#ifdef __cplusplus\n";
-        header_out << "extern \"C\" {\n";
-        header_out << "#endif\n\n";
-        header_out << "#include \"krdtl/runtime.h\"\n";
-        header_out << "using kr::SrCpuState;\n\n";
-
-        for (const auto& [addr, name] : module.functions) {
-            header_out << "void " << name << "(SrCpuState* ctx);\n";
-        }
-
-        header_out << "\n";
-        header_out << "#ifdef __cplusplus\n";
-        header_out << "}\n";
-        header_out << "#endif\n";
-        header_out.close();
+    if (!header_out) {
+        std::cerr << "[Generator] Failed to open module header: "
+                  << header_path << "\n";
+        return false;
     }
+    header_out << "// Module header for " << module.name << "\n";
+    header_out << "// Auto-generated by KRTDLRecomp Generator\n\n";
+    header_out << "#pragma once\n\n";
+    header_out << "#include \"krdtl/runtime.h\"\n\n";
+    header_out << "#ifdef __cplusplus\n";
+    header_out << "extern \"C\" {\n";
+    header_out << "#endif\n\n";
+    for (const auto& [addr, name] : module.functions) {
+        header_out << "void " << name << "(GuestContext* ctx);\n";
+    }
+    header_out << "\n#ifdef __cplusplus\n";
+    header_out << "}\n";
+    header_out << "#endif\n";
+    header_out.close();
 
     std::cout << "[Generator] Generated C code for module: " << module.name << "\n";
 
@@ -868,36 +1075,25 @@ bool Generator::WriteRegistrationHeader() {
     out << "// Auto-generated function registration header\n";
     out << "// Generated by KRTDLRecomp Generator\n\n";
     out << "#pragma once\n\n";
+    out << "#include \"krdtl/runtime.h\"\n\n";
     out << "#ifdef __cplusplus\n";
-    out << "#include \"krdtl/runtime.h\"\n";
-    out << "using kr::SrCpuState;\n";
-    out << "extern \"C\" {\n";
-    out << "#else\n";
-    out << "#include \"krdtl/runtime.h\"\n";
     out << "extern \"C\" {\n";
     out << "#endif\n\n";
-    // Match the declarations in runtime.h
-    out << "void* sr_rt_guest_to_host(kr::SrCpuState* ctx, uint64_t addr, uint64_t size, int write);\n";
-    out << "void  sr_rt_call(kr::SrCpuState* ctx, uint64_t target);\n";
-    out << "void  sr_rt_handle_svc(kr::SrCpuState* ctx, uint32_t svc_id);\n";
-    out << "uint64_t sr_ldr64(kr::SrCpuState* ctx, kr::SrMemory* mem, uint64_t addr);\n\n";
-    out << "#ifdef __cplusplus\n";
+
+    for (const auto& module : modules_) {
+        for (const auto& [addr, name] : module.functions) {
+            out << "void " << name << "(GuestContext* ctx);\n";
+        }
+    }
+    out << "\n#ifdef __cplusplus\n";
     out << "}\n";
     out << "#endif\n\n";
 
-    // Forward declare all functions using SrCpuState* (matches generated C code)
+    out << "static inline void RegisterAllFunctions(void) {\n";
     for (const auto& module : modules_) {
         for (const auto& [addr, name] : module.functions) {
-            out << "void " << name << "(SrCpuState* ctx);\n";
-        }
-    }
-    out << "\n";
-
-    // Registration function
-    out << "static inline void RegisterAllFunctions() {\n";
-    for (const auto& module : modules_) {
-        for (const auto& [addr, name] : module.functions) {
-            out << "    sr_rt_register_function(0x" << std::hex << addr << std::dec << "ULL, " << name << ");\n";
+            out << "    sr_rt_register_function(0x" << std::hex << addr
+                << std::dec << "ULL, " << name << ");\n";
         }
     }
     out << "}\n";
@@ -1003,39 +1199,66 @@ bool Generator::WriteMainEntryPoint() {
     out << "// Auto-generated by KRTDLRecomp Generator\n\n";
     out << "#include <stdint.h>\n";
     out << "#include <stdio.h>\n\n";
-
-    out << "#include \"krdtl/runtime.h\"\n\n";
-
-    // Forward declare runtime functions (C-compatible)
-    out << "void* sr_rt_guest_to_host(GuestContext* ctx, uint64_t addr, uint64_t size, int write);\n";
-    out << "void  sr_rt_call(GuestContext* ctx, uint64_t target);\n";
-    out << "void  sr_rt_handle_svc(GuestContext* ctx, uint32_t svc_id);\n";
-    out << "uint64_t sr_ldr64(GuestContext* ctx, SrMemory* mem, uint64_t addr);\n\n";
-
-    // Forward declare all functions
+    out << "#include \"krdtl/runtime.h\"\n";
+    out << "#include \"registration.h\"\n\n";
+    uint64_t main_load_base = krdtl::nso::DEFAULT_NSO_BASE_ADDRESS;
     for (const auto& module : modules_) {
-        for (const auto& [addr, name] : module.functions) {
-            out << "void " << name << "(GuestContext* ctx);\n";
+        if (module.is_main && module.load_base != 0) {
+            main_load_base = module.load_base;
+            break;
         }
     }
-    out << "\n";
+    char main_base_hex[32];
+    std::snprintf(main_base_hex, sizeof(main_base_hex), "0x%llXULL",
+                  static_cast<unsigned long long>(main_load_base));
+    out << "#define KRTDL_MAIN_LOAD_BASE " << main_base_hex << "\n";
+    out << "#define KRTDL_GUEST_STACK_BASE 0x7F00000000ULL\n";
+    out << "#define KRTDL_GUEST_STACK_SIZE (1024u * 1024u)\n\n";
+    out << "static unsigned char g_guest_stack[KRTDL_GUEST_STACK_SIZE];\n\n";
 
-    // Main entry point
-    out << "int main(int argc, char** argv) {\n";
-    out << "    (void)argc; (void)argv;\n\n";
-    out << "    printf(\"KRTDLRecomp - Starting...\\n\");\n\n";
-    out << "    printf(\"KRTDLRecomp execution would start here.\\n\");\n\n";
-    out << "    // Initialize CPU state\n";
-    out << "    GuestContext ctx = {0};\n";
-    out << "    sr_cpu_init(&ctx);\n";
-    {
-        char entry_hex[32];
-        std::snprintf(entry_hex, sizeof(entry_hex), "0x%llXULL", static_cast<unsigned long long>(profile_.entry_point));
-        out << "    ctx.pc = " << entry_hex << "; // Main module entry point\n\n";
+    // Find the generated function for the configured entry point.
+    std::string entry_fn_name;
+    for (const auto& module : modules_) {
+        if (!module.is_main) continue;
+        for (const auto& [addr, name] : module.functions) {
+            if (addr == profile_.entry_point) {
+                entry_fn_name = name;
+                break;
+            }
+        }
+        if (!entry_fn_name.empty()) break;
     }
+
+    out << "int main(int argc, char** argv) {\n";
+    out << "    const char* game_path = argc > 1 ? argv[1] : \"ExeFS\";\n";
+    out << "    RegisterAllFunctions();\n\n";
+    out << "    uint64_t entry = 0;\n";
+    out << "    if (!sr_rt_map_nso_file(game_path, KRTDL_MAIN_LOAD_BASE, &entry)) {\n";
+    out << "        fprintf(stderr, \"KRTDLRecomp: failed to map main NSO from '%s'\\n\", game_path);\n";
+    out << "        fprintf(stderr, \"Usage: %s <ExeFS-dir-or-main-NSO>\\n\", argv[0]);\n";
+    out << "        return 1;\n";
+    out << "    }\n";
+    out << "    if (!sr_guest_memory_map(KRTDL_GUEST_STACK_BASE, g_guest_stack, KRTDL_GUEST_STACK_SIZE, 1)) {\n";
+    out << "        fprintf(stderr, \"KRTDLRecomp: failed to map guest stack\\n\");\n";
+    out << "        sr_guest_memory_clear();\n";
+    out << "        return 1;\n";
+    out << "    }\n\n";
+    out << "    GuestContext ctx;\n";
+    out << "    sr_cpu_init(&ctx);\n";
+    out << "    ctx.sp = KRTDL_GUEST_STACK_BASE + KRTDL_GUEST_STACK_SIZE;\n";
+    out << "    ctx.pc = entry;\n\n";
+    out << "    fprintf(stderr, \"KRTDLRecomp: mapped main at 0x%llx, entry 0x%llx\\n\",\n";
+    out << "            (unsigned long long)KRTDL_MAIN_LOAD_BASE,\n";
+    out << "            (unsigned long long)entry);\n";
+    out << "    fflush(stderr);\n\n";
     out << "    // Call the main module entry function\n";
-    out << "    // In a real implementation, this would be the actual entry point\n";
-    out << "    printf(\"KRTDLRecomp execution would start here.\\n\");\n\n";
+    if (!entry_fn_name.empty()) {
+        out << "    " << entry_fn_name << "(&ctx);\n";
+    } else {
+        out << "    sr_cpu_execute(&ctx, 0, entry);\n";
+    }
+    out << "\n    fprintf(stderr, \"KRTDLRecomp: main entry returned\\n\");\n";
+    out << "    sr_guest_memory_clear();\n";
     out << "    return 0;\n";
     out << "}\n";
 
@@ -1081,6 +1304,8 @@ bool Generator::WriteProvenance() {
         out << "name = \"" << EscapeToml(module.name) << "\"\n";
         out << "path = \"" << EscapeToml(module.path) << "\"\n";
         out << "is_main = " << (module.is_main ? "true" : "false") << "\n";
+        out << "load_base = \"0x" << std::hex << module.load_base << std::dec << "\"\n";
+        out << "image_size = " << module.image_size << "\n";
         out << "text_size = " << module.text_size << "\n";
         out << "rodata_size = " << module.rodata_size << "\n";
         out << "data_size = " << module.data_size << "\n";

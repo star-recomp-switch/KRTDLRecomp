@@ -41,6 +41,9 @@ struct NsoModule {
     std::vector<std::pair<uint64_t, std::string>> functions; // {guest_address, function_name}
     // Shader data
     std::unordered_map<uint64_t, std::vector<uint32_t>> shaders; // shader_id -> SPIR-V
+    // Guest memory placement
+    uint64_t load_base = 0;
+    uint64_t image_size = 0;
     // Metadata for provenance
     size_t text_size = 0;
     size_t rodata_size = 0;
@@ -59,6 +62,7 @@ private:
     bool ResolveGameSource();
     bool ParseKeys();
     bool ExtractNsoModules();
+    bool AssignModuleLoadBases();
     bool LoadKflModules();
     bool ProcessModule(const NsoModule& module);
     bool TranslateShaders();

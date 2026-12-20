@@ -2,6 +2,29 @@
 #include "svc_thread.cpp"  // Include the thread SVC implementation
 
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+
+namespace {
+
+using GuestFunction = void (*)(kr::SrCpuState*);
+
+std::mutex g_function_mutex;
+std::unordered_map<uint64_t, GuestFunction> g_functions;
+
+GuestFunction FindGuestFunction(uint64_t addr) {
+    std::lock_guard<std::mutex> lock(g_function_mutex);
+    auto it = g_functions.find(addr);
+    return it == g_functions.end() ? nullptr : it->second;
+}
+
+void RegisterGuestFunction(uint64_t addr, GuestFunction fn) {
+    if (fn == nullptr) return;
+    std::lock_guard<std::mutex> lock(g_function_mutex);
+    g_functions[addr] = fn;
+}
+
+} // namespace
 
 namespace kr {
 
@@ -34,16 +57,16 @@ void sr_str64(SrCpuState* cpu, SrMemory* mem, u64 addr, u64 value) {
 }
 
 void sr_rt_call(SrCpuState* cpu, u64 target) {
-    // Save return address (LR = PC + 4)
+    GuestFunction fn = FindGuestFunction(target);
+    if (fn) {
+        cpu->pc = target;
+        fn(cpu);
+        return;
+    }
+
+    // Save return address (LR = PC + 4) and record the unresolved target.
     cpu->x[30] = cpu->pc + 4;
-
-    // Jump to target
     cpu->pc = target;
-
-    // Note: In a real implementation, this would invoke the generated function
-    // For now, this is a stub
-    (void)cpu;
-    (void)target;
 }
 
 void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
@@ -57,16 +80,6 @@ void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
     // Other SVCs: system calls
     (void)cpu;
     (void)svc_id;
-}
-
-void* sr_rt_guest_to_host(SrCpuState* cpu, u64 addr, u64 size, int write) {
-    (void)cpu;
-    (void)size;
-    (void)write;
-
-    // Simple flat memory model
-    // In a real implementation, this would do page table walks
-    return nullptr;
 }
 
 KRTDL_API void sr_cpu_init(SrCpuState* cpu) {
@@ -91,10 +104,13 @@ void sr_cpu_reset(SrCpuState* cpu) {
 }
 
 u64 sr_cpu_execute(SrCpuState* cpu, SrMemory* mem, u64 entry_point) {
-    cpu->pc = entry_point;
-    // In a real implementation, this would jump to the generated code
-    // For now, return 0
     (void)mem;
+    cpu->pc = entry_point;
+    GuestFunction fn = FindGuestFunction(entry_point);
+    if (!fn) {
+        return 1;
+    }
+    fn(cpu);
     return 0;
 }
 
@@ -245,6 +261,47 @@ KRTDL_API void sr_str64(GuestContext* cpu, SrMemory* mem, uint64_t addr, uint64_
     return kr::sr_str64(reinterpret_cast<kr::SrCpuState*>(cpu), reinterpret_cast<kr::SrMemory*>(mem), addr, value);
 }
 
+// C-linkage wrappers for the vector/SIMD helpers used by generated C code.
+KRTDL_API float sr_v_get_s(const void* v_reg) {
+    return kr::sr_v_get_s(v_reg);
+}
+
+KRTDL_API void sr_v_set_s(void* v_reg, float value) {
+    kr::sr_v_set_s(v_reg, value);
+}
+
+KRTDL_API double sr_v_get_d(const void* v_reg) {
+    return kr::sr_v_get_d(v_reg);
+}
+
+KRTDL_API void sr_v_set_d(void* v_reg, double value) {
+    kr::sr_v_set_d(v_reg, value);
+}
+
+KRTDL_API float sr_v_get_lane_s(const void* v_reg, int lane) {
+    return kr::sr_v_get_lane_s(v_reg, lane);
+}
+
+KRTDL_API void sr_v_set_lane_s(void* v_reg, int lane, float value) {
+    kr::sr_v_set_lane_s(v_reg, lane, value);
+}
+
+KRTDL_API double sr_v_get_lane_d(const void* v_reg, int lane) {
+    return kr::sr_v_get_lane_d(v_reg, lane);
+}
+
+KRTDL_API void sr_v_set_lane_d(void* v_reg, int lane, double value) {
+    kr::sr_v_set_lane_d(v_reg, lane, value);
+}
+
+KRTDL_API void sr_v_load16(void* v_reg, const float* src) {
+    kr::sr_v_load16(v_reg, src);
+}
+
+KRTDL_API void sr_v_store16(const void* v_reg, float* dst) {
+    kr::sr_v_store16(v_reg, dst);
+}
+
 KRTDL_API void sr_rt_call(GuestContext* ctx, uint64_t target) {
     return kr::sr_rt_call(reinterpret_cast<kr::SrCpuState*>(ctx), target);
 }
@@ -253,14 +310,8 @@ KRTDL_API void sr_rt_handle_svc(GuestContext* ctx, uint32_t svc_id) {
     return kr::sr_rt_handle_svc(reinterpret_cast<kr::SrCpuState*>(ctx), svc_id);
 }
 
-KRTDL_API void* sr_rt_guest_to_host(GuestContext* ctx, uint64_t addr, uint64_t size, int write) {
-    return kr::sr_rt_guest_to_host(reinterpret_cast<kr::SrCpuState*>(ctx), addr, size, write);
-}
-
 KRTDL_API void sr_rt_register_function(uint64_t guest_addr, void (*fn)(GuestContext*)) {
-    // No-op for C API - functions are registered via the generated code
-    (void)guest_addr;
-    (void)fn;
+    RegisterGuestFunction(guest_addr, fn);
 }
 
 } // extern "C"

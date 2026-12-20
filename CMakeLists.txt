@@ -283,11 +283,11 @@ add_subdirectory(src/gui/imgui)
 # Include codegen library
 add_subdirectory(src/codegen)
 
+# Include NSO parser (runtime guest loader depends on it)
+add_subdirectory(src/nso)
+
 # Include runtime library (static, for internal use)
 add_subdirectory(src/rt)
-
-# Include NSO parser
-add_subdirectory(src/nso)
 
 # Include HLE services
 add_subdirectory(src/hle)

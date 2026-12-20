@@ -22,4 +22,8 @@ common::Result<std::unique_ptr<ir::Module>> Translate(
     common::span<const u8> code,
     const TranslateOptions& options = {});
 
+// Free the per-module IRBuilder storage kept for a translated module.
+// Call this after codegen has consumed the module.
+void ReleaseModuleBuilder(ir::Module* module);
+
 } // namespace sr::translator
