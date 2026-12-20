@@ -9,6 +9,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 
 using namespace kr::hle;
@@ -57,6 +58,11 @@ uint64_t HostFileSize(const std::string& path) {
     if (!file.is_open()) return 0;
     std::streampos pos = file.tellg();
     return pos > 0 ? static_cast<uint64_t>(pos) : 0;
+}
+
+bool HostDirectoryExists(const std::string& path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && (st.st_mode & S_IFDIR) != 0;
 }
 
 } // namespace
@@ -181,6 +187,10 @@ TEST(HleServiceManager, SessionLifecycle) {
 
 TEST(HleFileSystem, OpenFile) {
     SetGamePaths();
+    const std::string exefs_main = GetExefsPath() + "/main";
+    if (HostFileSize(exefs_main) == 0) {
+        GTEST_SKIP() << "ExeFS/main not found at " << exefs_main;
+    }
     ASSERT_TRUE(CreateBuiltinServices());
     ServiceManager& sm = ServiceManager::instance();
 
@@ -199,7 +209,6 @@ TEST(HleFileSystem, OpenFile) {
     result = fs->dispatch(nullptr, 6, &handle, sizeof(handle), &size, sizeof(size));
     EXPECT_EQ(result, Result::Success);
 
-    const std::string exefs_main = GetExefsPath() + "/main";
     const uint64_t expected_size = HostFileSize(exefs_main);
     ASSERT_GT(expected_size, 0ull) << "cannot read " << exefs_main;
     EXPECT_EQ(size, expected_size);
@@ -207,6 +216,10 @@ TEST(HleFileSystem, OpenFile) {
 
 TEST(HleFileSystem, OpenDirectory) {
     SetGamePaths();
+    const std::string exefs_dir = GetExefsPath();
+    if (!HostDirectoryExists(exefs_dir)) {
+        GTEST_SKIP() << "ExeFS directory not found at " << exefs_dir;
+    }
     ASSERT_TRUE(CreateBuiltinServices());
     ServiceManager& sm = ServiceManager::instance();
 
