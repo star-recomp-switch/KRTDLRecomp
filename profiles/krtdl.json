@@ -4,6 +4,5 @@
   "platform": "switch1",
   "region": "ALL",
   "graphics": "maxwell",
-  "entry_point": "0x15729FFED30",
   "modules": ["main", "rtld", "sdk", "subsdk0"]
 }

@@ -4,6 +4,7 @@
 #include "generator.h"
 #include <fstream>
 #include <iostream>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -15,6 +16,7 @@
 #include <algorithm>
 
 #include "krdtl/nso/nso.h"
+#include "krdtl/game/nso_entry.h"
 #include "krdtl/shader/shader.h"
 #include "krdtl/nvn/command_translator.h"
 #include "krdtl/nvn/resource_manager.h"
@@ -352,8 +354,9 @@ bool Generator::ParseKeys() {
         // Trim trailing whitespace from value
         while (!value.empty() && isspace(value.back())) value.pop_back();
 
-        // Store in map
+        // Store in map (key names are case-insensitive, as in prod.keys)
         if (!key.empty()) {
+            for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             keys_[key] = value;
         }
     }
@@ -372,12 +375,12 @@ bool Generator::ParseKeys() {
         "master_key_07",
         "master_key_08",
         "master_key_09",
-        "master_key_0A",
-        "master_key_0B",
-        "master_key_0C",
-        "master_key_0D",
-        "master_key_0E",
-        "master_key_0F",
+        "master_key_0a",
+        "master_key_0b",
+        "master_key_0c",
+        "master_key_0d",
+        "master_key_0e",
+        "master_key_0f",
         "titlekek_source",
         "header_key_source",
         "key_area_key_application_00"
@@ -416,6 +419,31 @@ bool Generator::ExtractNsoModules() {
     if (modules_.empty() || !has_main) {
         std::cerr << "[Generator] No main NSO module found in ExeFS (check profile modules)\n";
         return false;
+    }
+
+    if (profile_.entry_point == 0) {
+        const NsoModule* main_module = nullptr;
+        for (const auto& module : modules_) {
+            if (module.is_main) {
+                main_module = &module;
+                break;
+            }
+        }
+        std::string entry_error;
+        uint64_t detected = 0;
+        if (!main_module ||
+            !game::DetectNsoEntryPointFromFile(main_module->path, detected, &entry_error)) {
+            std::cerr << "[Generator] Failed to detect main entry point: "
+                      << (main_module ? entry_error : std::string("main module not found"))
+                      << " (set \"entry_point\" in the profile to override)\n";
+            return false;
+        }
+        profile_.entry_point = detected;
+        std::cout << "[Generator] Detected main entry point: 0x" << std::hex << detected
+                  << std::dec << "\n";
+    } else {
+        std::cout << "[Generator] Using profile entry point: 0x" << std::hex << profile_.entry_point
+                  << std::dec << "\n";
     }
 
     return true;

@@ -66,7 +66,6 @@ GameProfile GameProfile::DefaultKrtdl() {
     profile.platform = GamePlatform::Switch1;
     profile.region = "ALL";
     profile.graphics = GraphicsBackend::MaxwellNvn;
-    profile.entry_point = 0x15729FFED30ULL;
     profile.modules = {"main", "rtld", "sdk", "subsdk0"};
     return profile;
 }
@@ -86,10 +85,6 @@ std::string GameProfile::GraphicsName() const {
 bool GameProfile::Validate(std::string* error) const {
     if (!IsValidTitleId(title_id)) {
         if (error) *error = "title_id must be 16 hex characters";
-        return false;
-    }
-    if (entry_point == 0) {
-        if (error) *error = "\"entry_point\" must be set to a non-zero address";
         return false;
     }
     if (modules.empty()) {

@@ -236,7 +236,7 @@ the built-in KRTDL profile when `--profile` is not given.
 | `platform` | `switch1` or `switch2` |
 | `region` | Region string (default `ALL`) |
 | `graphics` | `auto`, `maxwell` (NVN) or `ampere` (NVN2) |
-| `entry_point` | Main module entry point as hex string or number (required, non-zero) |
+| `entry_point` | Optional main entry point override as hex string or number; when omitted, the generator detects it from the main NSO `.text` segment |
 | `modules` | ExeFS module names to translate; must include `main` |
 | `patches` | Optional string map for per-game settings |
 

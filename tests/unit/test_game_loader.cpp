@@ -8,6 +8,7 @@
 #include <krdtl/game/keys.h>
 #include <krdtl/game/nca.h>
 #include <krdtl/game/npdm.h>
+#include <krdtl/game/nso_entry.h>
 #include <krdtl/game/profile.h>
 
 #include <openssl/evp.h>
@@ -700,6 +701,36 @@ TEST(Npdm, ParsesProgramIdAndFlags) {
     EXPECT_FALSE(ParseNpdm(Bytes(0x80, 0), info, &error));
 }
 
+TEST(NsoEntry, DetectsEntryPointFromHeader) {
+    std::vector<uint8_t> header(0x100, 0);
+    std::memcpy(header.data(), "NSO0", 4);
+    WriteLe32(header, 0x10, 0x100); // text file offset
+    WriteLe32(header, 0x14, 0x2000); // text memory offset
+    WriteLe32(header, 0x18, 0x1000); // text size
+
+    uint64_t entry = 0;
+    std::string error;
+    ASSERT_TRUE(DetectNsoEntryPoint(header, entry, &error)) << error;
+    EXPECT_EQ(entry, kNsoDefaultLoadBase + 0x2000ULL);
+
+    header[0] = 'X';
+    EXPECT_FALSE(DetectNsoEntryPoint(header, entry, &error));
+    header[0] = 'N';
+    WriteLe32(header, 0x18, 0);
+    EXPECT_FALSE(DetectNsoEntryPoint(header, entry, &error));
+    EXPECT_FALSE(DetectNsoEntryPoint(std::vector<uint8_t>(0x10, 0), entry, &error));
+
+    WriteLe32(header, 0x14, 0);
+    WriteLe32(header, 0x18, 0x1000);
+    const std::string path = WorkPath("main");
+    ASSERT_TRUE(MakeDirs("krdtl_loader_test_tmp"));
+    ASSERT_TRUE(WriteBytes(path, header));
+    ASSERT_TRUE(DetectNsoEntryPointFromFile(path, entry, &error)) << error;
+    EXPECT_EQ(entry, kNsoDefaultLoadBase);
+    EXPECT_FALSE(DetectNsoEntryPointFromFile(WorkPath("missing"), entry, &error));
+    RemoveTree("krdtl_loader_test_tmp");
+}
+
 // ---------------------------------------------------------------------------
 // Profile tests
 // ---------------------------------------------------------------------------
@@ -737,11 +768,6 @@ TEST(GameProfile, RejectsInvalidProfiles) {
     EXPECT_FALSE(GameProfile::FromJsonText(
         R"({"title_id": "1234", "entry_point": "0x1000", "modules": ["main"]})", profile, &error));
     EXPECT_FALSE(GameProfile::FromJsonText(
-        R"({"title_id": "01006b601380e000", "modules": ["main"]})", profile, &error));
-    EXPECT_FALSE(GameProfile::FromJsonText(
-        R"({"title_id": "01006b601380e000", "entry_point": "0x0", "modules": ["main"]})",
-        profile, &error));
-    EXPECT_FALSE(GameProfile::FromJsonText(
         R"({"title_id": "01006b601380e000", "entry_point": "0x1000", "modules": ["rtld"]})",
         profile, &error));
     EXPECT_FALSE(GameProfile::FromJsonText(
@@ -752,6 +778,14 @@ TEST(GameProfile, RejectsInvalidProfiles) {
         profile, &error));
 }
 
+TEST(GameProfile, EntryPointIsOptional) {
+    GameProfile profile;
+    std::string error;
+    ASSERT_TRUE(GameProfile::FromJsonText(
+        R"({"title_id": "01006b601380e000", "modules": ["main"]})", profile, &error)) << error;
+    EXPECT_EQ(profile.entry_point, 0u);
+}
+
 TEST(GameProfile, DefaultKrtdlIsValid) {
     const GameProfile profile = GameProfile::DefaultKrtdl();
     std::string error;
@@ -760,7 +794,7 @@ TEST(GameProfile, DefaultKrtdlIsValid) {
     EXPECT_EQ(profile.title_name, "Kirby's Return to Dream Land Deluxe");
     EXPECT_EQ(profile.platform, GamePlatform::Switch1);
     EXPECT_EQ(profile.graphics, GraphicsBackend::MaxwellNvn);
-    EXPECT_EQ(profile.entry_point, 0x15729FFED30ULL);
+    EXPECT_EQ(profile.entry_point, 0u);
     ASSERT_EQ(profile.modules.size(), 4u);
     EXPECT_EQ(profile.modules[0], "main");
 }

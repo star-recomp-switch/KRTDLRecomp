@@ -7,23 +7,35 @@
 #include <string>
 #include <vector>
 
+#include <sys/stat.h>
+
 #ifdef _WIN32
 #include <direct.h>
 #else
-#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 namespace krdtl::game::detail {
 
 inline bool FileExists(const std::string& path) {
+#ifdef _WIN32
+    // Use the 64-bit stat on Windows: plain stat() fails for files over 2 GiB.
+    struct _stat64 st;
+    return _stat64(path.c_str(), &st) == 0 && (st.st_mode & _S_IFREG) != 0;
+#else
     struct stat st;
     return stat(path.c_str(), &st) == 0 && (st.st_mode & S_IFREG) != 0;
+#endif
 }
 
 inline bool DirectoryExists(const std::string& path) {
+#ifdef _WIN32
+    struct _stat64 st;
+    return _stat64(path.c_str(), &st) == 0 && (st.st_mode & _S_IFDIR) != 0;
+#else
     struct stat st;
     return stat(path.c_str(), &st) == 0 && (st.st_mode & S_IFDIR) != 0;
+#endif
 }
 
 inline std::string JoinPath(const std::string& a, const std::string& b) {

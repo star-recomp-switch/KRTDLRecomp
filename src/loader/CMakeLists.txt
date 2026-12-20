@@ -8,6 +8,7 @@ add_library(krdtl_loader STATIC
     crypto.cpp
     nca.cpp
     npdm.cpp
+    nso_entry.cpp
     profile.cpp
     game_loader.cpp
 )
@@ -35,6 +36,7 @@ install(FILES
     ${CMAKE_SOURCE_DIR}/include/krdtl/game/container.h
     ${CMAKE_SOURCE_DIR}/include/krdtl/game/nca.h
     ${CMAKE_SOURCE_DIR}/include/krdtl/game/npdm.h
+    ${CMAKE_SOURCE_DIR}/include/krdtl/game/nso_entry.h
     ${CMAKE_SOURCE_DIR}/include/krdtl/game/profile.h
     ${CMAKE_SOURCE_DIR}/include/krdtl/game/game_loader.h
     DESTINATION include/krdtl/game

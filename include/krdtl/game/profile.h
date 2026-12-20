@@ -26,7 +26,7 @@ struct GameProfile {
     GamePlatform platform = GamePlatform::Switch1;
     std::string region = "ALL";
     GraphicsBackend graphics = GraphicsBackend::Auto;
-    uint64_t entry_point = 0; // main module entry point (required, non-zero)
+    uint64_t entry_point = 0; // optional main entry point override; 0 = auto-detect
     std::vector<std::string> modules; // ExeFS modules to translate, must include "main"
     std::map<std::string, std::string> patches; // reserved per-game settings
 
