@@ -65,6 +65,12 @@ struct NsoImage {
     u64 rodata_mem_off;
     u64 data_mem_off;
     u64 bss_size;              // zeroed tail after .data
+    u64 init_array_start = 0;  // image offset of DT_INIT_ARRAY
+    u64 init_array_size = 0;   // byte size of DT_INIT_ARRAY
+    u64 fini_array_start = 0;  // image offset of DT_FINI_ARRAY
+    u64 fini_array_size = 0;   // byte size of DT_FINI_ARRAY
+    u64 dt_init = 0;           // image offset of DT_INIT (module entry)
+    u64 dt_fini = 0;           // image offset of DT_FINI
 
     // Dynamic metadata parsed from MOD0.
     std::vector<std::string> needed;         // DT_NEEDED module names

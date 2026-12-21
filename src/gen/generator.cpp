@@ -15,6 +15,7 @@
 #include <vector>
 #include <algorithm>
 
+#include "switchrecomp/runtime/nso.h"
 #include "krdtl/nso/nso.h"
 #include "krdtl/game/nso_entry.h"
 #include "krdtl/shader/shader.h"
@@ -252,6 +253,11 @@ bool Generator::Run() {
     // Step 3 (Milestone 8): Load KFL-specific modules from ExeFS
     if (!LoadKflModules()) {
         std::cerr << "[Generator] Failed to load KFL modules\n";
+        return false;
+    }
+
+    if (!CollectReferencedExports()) {
+        std::cerr << "[Generator] Failed to collect referenced exports\n";
         return false;
     }
 
@@ -611,6 +617,135 @@ bool Generator::LoadKflModules() {
     return true;
 }
 
+bool Generator::CollectReferencedExports() {
+    struct ExportInfo {
+        std::string module;
+        uint64_t value = 0;
+        bool is_func = false;
+    };
+    std::vector<sr::runtime::NsoImage> images(modules_.size());
+    for (size_t i = 0; i < modules_.size(); ++i) {
+        FILE* f = std::fopen(modules_[i].path.c_str(), "rb");
+        if (!f) {
+            std::cerr << "[Generator] Cannot open NSO for symbol scan: "
+                      << modules_[i].path << "\n";
+            return false;
+        }
+        std::fseek(f, 0, SEEK_END);
+        const long size = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        std::vector<uint8_t> bytes(size > 0 ? static_cast<size_t>(size) : 0);
+        if (!bytes.empty() && std::fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) {
+            std::fclose(f);
+            return false;
+        }
+        std::fclose(f);
+        auto parsed = sr::runtime::ParseNso(
+            sr::common::span<const uint8_t>(bytes.data(), bytes.size()), modules_[i].name);
+        if (!parsed) {
+            std::cerr << "[Generator] Symbol scan failed for " << modules_[i].name
+                      << ": " << parsed.error().message << "\n";
+            return false;
+        }
+        images[i] = std::move(parsed.value());
+    }
+
+    referenced_exports_.clear();
+    std::unordered_map<std::string, ExportInfo> exports;
+    for (size_t i = 0; i < images.size(); ++i) {
+        const auto& img = images[i];
+        for (const auto& sym : img.symbols) {
+            if (sym.shndx == 0 || sym.name.empty()) continue;
+            ExportInfo info;
+            info.module = modules_[i].name;
+            info.value = sym.value;
+            info.is_func = (sym.info & 0xf) == 2 &&
+                sym.value >= img.text_mem_off &&
+                sym.value < img.text_mem_off + img.text.size();
+            exports[sym.name] = info;
+            if (info.is_func && (sym.value % 4) == 0) {
+                referenced_exports_[modules_[i].name].push_back(sym.value);
+            }
+        }
+    }
+    for (size_t m = 0; m < images.size(); ++m) {
+        const auto& img = images[m];
+        auto is_text_target = [&](uint64_t value) {
+            return value >= img.text_mem_off &&
+                   value < img.text_mem_off + img.text.size() &&
+                   (value % 4) == 0 && value != 0;
+        };
+        std::unordered_map<uint64_t, uint64_t> relative_values;
+        for (const auto& reloc : img.relocations) {
+            if (reloc.type == sr::runtime::R_AARCH64_RELATIVE) {
+                const uint64_t value = static_cast<uint64_t>(reloc.addend);
+                relative_values[reloc.offset] = value;
+                // Data/rodata pointers to code are function pointers
+                // (vtables, callback tables). Add them as callable entries.
+                const bool in_data = reloc.offset >= img.data_mem_off &&
+                    reloc.offset < img.data_mem_off + img.data.size();
+                const bool in_rodata = reloc.offset >= img.rodata_mem_off &&
+                    reloc.offset < img.rodata_mem_off + img.rodata.size();
+                if ((in_data || in_rodata) && is_text_target(value)) {
+                    referenced_exports_[modules_[m].name].push_back(value);
+                }
+                continue;
+            }
+            if (reloc.type != sr::runtime::R_AARCH64_ABS64 &&
+                reloc.type != sr::runtime::R_AARCH64_GLOB_DAT &&
+                reloc.type != sr::runtime::R_AARCH64_JUMP_SLOT) {
+                continue;
+            }
+            if (reloc.sym >= img.symbols.size()) continue;
+            const auto& sym = img.symbols[reloc.sym];
+            if (sym.shndx != 0) {
+                if ((sym.info & 0xf) == 2 && is_text_target(sym.value)) {
+                    referenced_exports_[modules_[m].name].push_back(sym.value);
+                }
+                continue;
+            }
+            if (sym.name.empty()) continue;
+            auto it = exports.find(sym.name);
+            if (it == exports.end() || !it->second.is_func) continue;
+            referenced_exports_[it->second.module].push_back(it->second.value);
+        }
+        // DT_INIT / DT_FINI are called directly by the loader / rtld, so
+        // they must be function entries (main DT_INIT is crt0 at text+0x30).
+        if (img.dt_init != 0 && is_text_target(img.dt_init)) {
+            referenced_exports_[modules_[m].name].push_back(img.dt_init);
+        }
+        if (img.dt_fini != 0 && is_text_target(img.dt_fini)) {
+            referenced_exports_[modules_[m].name].push_back(img.dt_fini);
+        }
+        // Functions listed in DT_INIT_ARRAY / DT_FINI_ARRAY are called via
+        // function pointers, so they need callable generated entries too.
+        const std::pair<uint64_t, uint64_t> arrays[2] = {
+            {img.init_array_start, img.init_array_size},
+            {img.fini_array_start, img.fini_array_size},
+        };
+        for (const auto& [start, size] : arrays) {
+            if (start == 0 || size == 0) continue;
+            for (uint64_t off = 0; off + 8 <= size; off += 8) {
+                auto it = relative_values.find(start + off);
+                if (it == relative_values.end()) continue;
+                if (is_text_target(it->second)) {
+                    referenced_exports_[modules_[m].name].push_back(it->second);
+                }
+            }
+        }
+    }
+    size_t total = 0;
+    for (auto& [name, values] : referenced_exports_) {
+        std::sort(values.begin(), values.end());
+        values.erase(std::unique(values.begin(), values.end()), values.end());
+        total += values.size();
+        std::cout << "[Generator] Referenced exports in " << name << ": "
+                  << values.size() << "\n";
+    }
+    std::cout << "[Generator] Total referenced exported functions: " << total << "\n";
+    return true;
+}
+
 bool Generator::ProcessModule(const NsoModule& module) {
     std::cout << "[Generator] Processing module: " << module.name << "\n";
 
@@ -655,24 +790,285 @@ bool Generator::ProcessModule(const NsoModule& module) {
     const uint64_t text_base = module_base + text_section->virtual_offset;
     const size_t num_words = text_size / 4u;
 
-    // Split .text into functions: offset 0 plus every aligned BL target inside
-    // .text. Each slice is translated as one function at its guest address.
+    // Split .text into slices at offset 0 and at every branch target or call
+    // target inside .text. A slice never contains a branch target other than
+    // its first word, so local branch targets are always in-slice and
+    // out-of-slice branches lower to tail calls.
     std::vector<uint32_t> function_starts;
     function_starts.push_back(0);
-    for (size_t i = 0; i < num_words; ++i) {
-        const uint8_t* p = text_data + i * 4u;
-        const uint32_t word = static_cast<uint32_t>(p[0]) |
-                              (static_cast<uint32_t>(p[1]) << 8) |
-                              (static_cast<uint32_t>(p[2]) << 16) |
-                              (static_cast<uint32_t>(p[3]) << 24);
-        if ((word & 0xFC000000u) != 0x94000000u) continue;  // BL
-        int32_t imm26 = static_cast<int32_t>(word & 0x03FFFFFFu);
-        if (imm26 & 0x02000000) imm26 |= static_cast<int32_t>(0xFC000000u);
-        const int64_t target = static_cast<int64_t>(i) * 4 +
-                               static_cast<int64_t>(imm26) * 4;
+    auto sign_extend = [](uint64_t value, int bits) -> int64_t {
+        const uint64_t sign = 1ULL << (bits - 1);
+        return static_cast<int64_t>((value ^ sign) - sign);
+    };
+    auto add_branch_target = [&](int64_t target) {
         if (target > 0 && target < static_cast<int64_t>(text_size) &&
             (target % 4) == 0) {
             function_starts.push_back(static_cast<uint32_t>(target));
+        }
+    };
+    for (size_t i = 0; i < num_words; ++i) {
+        const uint32_t word = ReadLe32(text_data + i * 4u);
+        const int64_t pc = static_cast<int64_t>(i) * 4;
+        if ((word & 0xFC000000u) == 0x94000000u ||
+            (word & 0xFC000000u) == 0x14000000u) {  // BL / B
+            const int64_t imm26 = sign_extend(word & 0x03FFFFFFu, 26);
+            add_branch_target(pc + imm26 * 4);
+        } else if ((word & 0xFF000010u) == 0x54000000u) {  // B.cond
+            const int64_t imm19 = sign_extend((word >> 5) & 0x7FFFFu, 19);
+            add_branch_target(pc + imm19 * 4);
+        } else if ((word & 0x7F000000u) == 0x34000000u ||
+                   (word & 0x7F000000u) == 0x35000000u) {  // CBZ / CBNZ
+            const int64_t imm19 = sign_extend((word >> 5) & 0x7FFFFu, 19);
+            add_branch_target(pc + imm19 * 4);
+        } else if ((word & 0x7F000000u) == 0x36000000u ||
+                   (word & 0x7F000000u) == 0x37000000u) {  // TBZ / TBNZ
+            const int64_t imm14 = sign_extend((word >> 5) & 0x3FFFu, 14);
+            add_branch_target(pc + imm14 * 4);
+        }
+    }
+    // GCC get_pc_thunk callsites build local function pointers as a 32-bit
+    // PC-relative literal in the word after `bl thunk`, where the thunk is
+    // `ldr wR, [x30]; sxtw xR, wR; add xR, xR, x30`. Add the computed address
+    // of each such call as a slice start so indirect calls land on a function.
+    std::vector<uint32_t> pc_thunk_starts;
+    for (size_t i = 0; i + 2 < num_words; ++i) {
+        const uint32_t ldr = ReadLe32(text_data + i * 4u);
+        if ((ldr & 0xFFFFFC00u) != 0xB9400000u ||
+            ((ldr >> 5) & 0x1Fu) != 30u) {
+            continue;
+        }
+        const uint32_t rt = ldr & 0x1Fu;
+        bool has_sxtw = false;
+        bool has_add = false;
+        for (size_t k = i + 1; k < num_words && k <= i + 3; ++k) {
+            const uint32_t wk = ReadLe32(text_data + k * 4u);
+            if ((wk & 0xFFFFFC00u) == 0x93407C00u &&
+                (wk & 0x1Fu) == rt && ((wk >> 5) & 0x1Fu) == rt) {
+                has_sxtw = true;
+            }
+            if ((wk & 0xFF3FFC00u) == 0x8B1E0000u &&
+                (wk & 0x1Fu) == rt && ((wk >> 5) & 0x1Fu) == rt) {
+                has_add = true;
+            }
+        }
+        if (has_sxtw && has_add) {
+            pc_thunk_starts.push_back(static_cast<uint32_t>(i * 4u));
+        }
+    }
+    if (!pc_thunk_starts.empty()) {
+        for (size_t i = 0; i + 1 < num_words; ++i) {
+            const uint32_t word = ReadLe32(text_data + i * 4u);
+            if ((word & 0xFC000000u) != 0x94000000u) continue;
+            const int64_t pc = static_cast<int64_t>(i) * 4;
+            const int64_t target = pc + sign_extend(word & 0x03FFFFFFu, 26) * 4;
+            if (target < 0 || (target % 4) != 0) continue;
+            bool is_thunk = false;
+            for (const uint32_t thunk : pc_thunk_starts) {
+                if (target == static_cast<int64_t>(thunk)) {
+                    is_thunk = true;
+                    break;
+                }
+            }
+            if (!is_thunk) continue;
+            const int64_t ret_pc = pc + 4;
+            const uint32_t literal = ReadLe32(text_data + (i + 1) * 4u);
+            add_branch_target(ret_pc + sign_extend(literal, 32));
+        }
+    }
+    // Switch jump tables: GCC emits `adr xB, table_base; ldrb/ldrh wT,
+    // [xTable, xIdx]; add xB, xB, wT, lsl #2; br xB` with byte or halfword
+    // offsets relative to the base. These computed targets are not direct
+    // branch targets, so find the table entries and add every target as a
+    // split point too.
+    auto ImageByteAt = [&](uint64_t image_off, uint8_t& out) -> bool {
+        const krdtl::nso::SectionType types[] = {
+            krdtl::nso::SectionType::Text,
+            krdtl::nso::SectionType::Rodata,
+            krdtl::nso::SectionType::Data,
+        };
+        for (auto type : types) {
+            const auto* sec = nso.get_section(type);
+            if (!sec) continue;
+            if (image_off >= sec->virtual_offset &&
+                image_off < sec->virtual_offset + sec->data.size()) {
+                out = sec->data[static_cast<size_t>(image_off - sec->virtual_offset)];
+                return true;
+            }
+        }
+        return false;
+    };
+    auto IsCmpImm = [](uint32_t w, uint32_t& reg, uint32_t& imm) -> bool {
+        // SUBS WZR/XZR, Wn/Xn, #imm12 (CMP Wn/Xn, #imm12) with shift=0.
+        if (((w >> 24) & 0x1Fu) != 0x11u) return false;
+        if (((w >> 29) & 0x3u) != 0x3u) return false;
+        if (((w >> 22) & 0x1u) != 0u) return false;
+        if ((w & 0x1Fu) != 31u) return false;
+        reg = (w >> 5) & 0x1Fu;
+        imm = (w >> 10) & 0xFFFu;
+        return true;
+    };
+    for (size_t i = 0; i < num_words; ++i) {
+        const uint32_t adr = ReadLe32(text_data + i * 4u);
+        if ((adr & 0x9F000000u) != 0x10000000u) continue;  // ADR
+        const uint32_t adr_rd = adr & 0x1Fu;
+        const uint64_t adr_imm_raw =
+            ((static_cast<uint64_t>(adr >> 5) & 0x7FFFFu) << 2) |
+            ((adr >> 29) & 0x3u);
+        const int64_t adr_pc = static_cast<int64_t>(i) * 4;
+        const int64_t table_base = adr_pc + sign_extend(adr_imm_raw, 21);
+        if (table_base <= 0 || table_base >= static_cast<int64_t>(text_size) ||
+            (table_base % 4) != 0) {
+            continue;
+        }
+        size_t ldr_idx = 0;
+        for (size_t k = i + 1; k < num_words && k <= i + 5; ++k) {
+            const uint32_t wk = ReadLe32(text_data + k * 4u);
+            const uint32_t size = (wk >> 30) & 0x3u;
+            const uint32_t v = (wk >> 26) & 0x1u;
+            const uint32_t opc = (wk >> 22) & 0x3u;
+            if ((wk & 0x3F200C00u) == 0x38200800u && (size == 0 || size == 1) &&
+                v == 0 && opc == 1) {  // LDRB/LDRH Wt, [Xn, Xm, LSL #size]
+                ldr_idx = k;
+                break;
+            }
+        }
+        if (ldr_idx == 0) continue;
+        const uint32_t ldr = ReadLe32(text_data + ldr_idx * 4u);
+        const uint32_t table_reg = (ldr >> 5) & 0x1Fu;
+        const uint32_t index_reg = (ldr >> 16) & 0x1Fu;
+        const uint32_t byte_reg = ldr & 0x1Fu;
+        const uint32_t entry_size = ((ldr >> 30) & 0x3u) == 1 ? 2u : 1u;
+        size_t br_idx = 0;
+        uint32_t add_rd = 0;
+        for (size_t k = ldr_idx + 1; k < num_words && k <= ldr_idx + 3; ++k) {
+            const uint32_t wk = ReadLe32(text_data + k * 4u);
+            if ((wk & 0xFF200000u) != 0x8B000000u) continue;  // ADD Xd, Xn, Xm, LSL
+            const uint32_t shift = (wk >> 22) & 0x3u;
+            const uint32_t imm6 = (wk >> 10) & 0x3Fu;
+            const uint32_t rm = (wk >> 16) & 0x1Fu;
+            const uint32_t rn = (wk >> 5) & 0x1Fu;
+            if (shift != 0 || imm6 != 2 || rm != byte_reg || rn != adr_rd) {
+                continue;
+            }
+            add_rd = wk & 0x1Fu;
+            for (size_t b = k + 1; b < num_words && b <= k + 2; ++b) {
+                const uint32_t wb = ReadLe32(text_data + b * 4u);
+                if ((wb & 0xFFFFFC1Fu) == 0xD61F0000u &&
+                    ((wb >> 5) & 0x1Fu) == add_rd) {
+                    br_idx = b;
+                    break;
+                }
+            }
+            break;
+        }
+        if (br_idx == 0) continue;
+
+        // Find the rodata table address loaded into table_reg just before LDRB.
+        uint64_t table_image_off = 0;
+        bool have_add = false;
+        uint64_t add_imm = 0;
+        bool resolved = false;
+        for (size_t q = ldr_idx; q-- > 0 && ldr_idx - q <= 64;) {
+            const uint32_t wq = ReadLe32(text_data + q * 4u);
+            if ((wq & 0x9F00001Fu) == (0x90000000u | table_reg)) {  // ADRP Xtable
+                const uint64_t immlo = (wq >> 29) & 0x3u;
+                const uint64_t immhi = (wq >> 5) & 0x7FFFFu;
+                const int64_t imm = sign_extend((immhi << 2) | immlo, 21);
+                const uint64_t q_pc = text_base + static_cast<uint64_t>(q) * 4u;
+                const uint64_t page = q_pc & ~0xFFFULL;
+                const uint64_t target_page = static_cast<uint64_t>(
+                    static_cast<int64_t>(page) + (imm << 12));
+                const uint64_t page_off = target_page - module_base;
+                table_image_off = page_off + (have_add ? add_imm : 0);
+                resolved = true;
+                break;
+            }
+            if ((wq & 0xFF800000u) == 0x91000000u &&  // ADD Xd, Xn, #imm12
+                ((wq >> 5) & 0x1Fu) == table_reg &&
+                (wq & 0x1Fu) == table_reg) {
+                add_imm = (wq >> 10) & 0xFFFu;
+                have_add = true;
+                continue;
+            }
+        }
+        if (!resolved) continue;
+
+        uint32_t table_len = 0;
+        uint32_t cmp_reg = 0;
+        uint32_t cmp_imm = 0;
+        for (size_t q = i; q-- > 0 && i - q <= 8;) {
+            const uint32_t wq = ReadLe32(text_data + q * 4u);
+            if (IsCmpImm(wq, cmp_reg, cmp_imm) && cmp_reg == index_reg) {
+                table_len = cmp_imm + 1;
+                break;
+            }
+        }
+        if (table_len == 0 || table_len > 256) table_len = 32;
+        for (uint32_t e = 0; e < table_len; ++e) {
+            uint8_t lo = 0, hi = 0;
+            const uint64_t entry_off = table_image_off + e * entry_size;
+            if (!ImageByteAt(entry_off, lo)) break;
+            if (entry_size == 2 && !ImageByteAt(entry_off + 1, hi)) break;
+            const uint32_t entry = static_cast<uint32_t>(lo) |
+                (entry_size == 2 ? static_cast<uint32_t>(hi) << 8 : 0u);
+            add_branch_target(table_base + static_cast<int64_t>(entry) * 4);
+        }
+    }
+    // PLT stubs: adrp x16; ldr x17,[x16,#imm]; add x16,x16,#imm; br x17.
+    for (size_t i = 3; i < num_words; ++i) {
+        const uint32_t br17 = ReadLe32(text_data + i * 4u);
+        if ((br17 & 0xFFFFFC1Fu) != 0xD61F0000u ||
+            ((br17 >> 5) & 0x1Fu) != 17u) {
+            continue;
+        }
+        const uint32_t adrp16 = ReadLe32(text_data + (i - 3) * 4u);
+        if ((adrp16 & 0x9F00001Fu) != 0x90000010u) continue;
+        // PLT0 starts one word earlier with stp x16, x30, [sp, #-16]!.
+        // The GOT resolver slot points at PLT0, so it must be a slice start.
+        const uint32_t plt0_stp = ReadLe32(text_data + (i - 4) * 4u);
+        if (plt0_stp == 0xA9BF7BF0u) {
+            function_starts.push_back(static_cast<uint32_t>((i - 4) * 4u));
+        } else {
+            function_starts.push_back(static_cast<uint32_t>((i - 3) * 4u));
+        }
+    }
+    // Local function pointers: GCC materializes addresses of local functions
+    // (for example callbacks passed to an API) as `adrp xD, page; add xD, xD,
+    // #lo12`. These targets are not branch targets, so add any text address
+    // computed this way as a slice start.
+    for (size_t i = 0; i < num_words; ++i) {
+        const uint32_t adrp = ReadLe32(text_data + i * 4u);
+        if ((adrp & 0x9F000000u) != 0x90000000u) continue;  // ADRP
+        const uint32_t rd = adrp & 0x1Fu;
+        const uint64_t immlo = (adrp >> 29) & 0x3u;
+        const uint64_t immhi = (adrp >> 5) & 0x7FFFFu;
+        const int64_t page_delta = sign_extend((immhi << 2) | immlo, 21) * 4096;
+        const uint64_t pc = text_base + static_cast<uint64_t>(i) * 4u;
+        const int64_t target_page =
+            static_cast<int64_t>(pc & ~0xFFFULL) + page_delta;
+        for (size_t k = i + 1; k < num_words && k <= i + 4; ++k) {
+            const uint32_t wk = ReadLe32(text_data + k * 4u);
+            if ((wk & 0xFF800000u) != 0x91000000u) continue;  // ADD (imm)
+            if (((wk >> 5) & 0x1Fu) != rd || (wk & 0x1Fu) != rd) continue;
+            const uint64_t imm12 = (wk >> 10) & 0xFFFu;
+            const uint64_t shift = (wk >> 22) & 0x1u;
+            const int64_t addend =
+                static_cast<int64_t>(imm12 << (shift ? 12 : 0));
+            add_branch_target(target_page + addend -
+                              static_cast<int64_t>(text_base));
+            break;
+        }
+    }
+    // Add exported functions referenced by relocations in other modules,
+    // so indirect calls through GOT/function pointers land on a function.
+    auto ref_it = referenced_exports_.find(module.name);
+    if (ref_it != referenced_exports_.end()) {
+        const uint64_t text_vaddr = text_section->virtual_offset;
+        for (const uint64_t value : ref_it->second) {
+            if (value < text_vaddr || value - text_vaddr >= text_size) continue;
+            const uint64_t off = value - text_vaddr;
+            if ((off % 4) != 0) continue;
+            function_starts.push_back(static_cast<uint32_t>(off));
         }
     }
     std::sort(function_starts.begin(), function_starts.end());
@@ -736,6 +1132,9 @@ bool Generator::ProcessModule(const NsoModule& module) {
         sr::translator::TranslateOptions translate_opts;
         translate_opts.base_address = guest_addr;
         translate_opts.strict_decode = false;
+        translate_opts.fallthrough_address =
+            (i + 1 < function_starts.size()) ? text_base + function_starts[i + 1] : 0;
+        (void)end;
 
         auto ir_module = sr::translator::Translate(
             sr::common::span<const uint8_t>(text_data + start, end - start),
@@ -1212,29 +1611,37 @@ bool Generator::WriteMainEntryPoint() {
     std::snprintf(main_base_hex, sizeof(main_base_hex), "0x%llXULL",
                   static_cast<unsigned long long>(main_load_base));
     out << "#define KRTDL_MAIN_LOAD_BASE " << main_base_hex << "\n";
+    uint64_t rtld_entry = 0;
+    for (const auto& module : modules_) {
+        if (module.name == "rtld" && module.load_base != 0) {
+            rtld_entry = module.load_base;
+            break;
+        }
+    }
+    char rtld_hex[32];
+    std::snprintf(rtld_hex, sizeof(rtld_hex), "0x%llXULL",
+                  static_cast<unsigned long long>(rtld_entry));
+    out << "#define KRTDL_RTLD_ENTRY " << rtld_hex << "\n";
     out << "#define KRTDL_GUEST_STACK_BASE 0x7F00000000ULL\n";
     out << "#define KRTDL_GUEST_STACK_SIZE (1024u * 1024u)\n\n";
     out << "static unsigned char g_guest_stack[KRTDL_GUEST_STACK_SIZE];\n\n";
 
-    // Find the generated function for the configured entry point.
-    std::string entry_fn_name;
+    out << "static const SrNsoModuleSpec g_nso_modules[] = {\n";
     for (const auto& module : modules_) {
-        if (!module.is_main) continue;
-        for (const auto& [addr, name] : module.functions) {
-            if (addr == profile_.entry_point) {
-                entry_fn_name = name;
-                break;
-            }
-        }
-        if (!entry_fn_name.empty()) break;
+        char base_hex[32];
+        std::snprintf(base_hex, sizeof(base_hex), "0x%llxULL",
+                      static_cast<unsigned long long>(module.load_base));
+        out << "    { \"" << module.name << "\", " << base_hex << " },\n";
     }
+    out << "};\n";
+    out << "#define KRTDL_NSO_MODULE_COUNT (sizeof(g_nso_modules) / sizeof(g_nso_modules[0]))\n\n";
 
     out << "int main(int argc, char** argv) {\n";
     out << "    const char* game_path = argc > 1 ? argv[1] : \"ExeFS\";\n";
     out << "    RegisterAllFunctions();\n\n";
     out << "    uint64_t entry = 0;\n";
-    out << "    if (!sr_rt_map_nso_file(game_path, KRTDL_MAIN_LOAD_BASE, &entry)) {\n";
-    out << "        fprintf(stderr, \"KRTDLRecomp: failed to map main NSO from '%s'\\n\", game_path);\n";
+    out << "    if (!sr_rt_map_nso_modules(game_path, g_nso_modules, KRTDL_NSO_MODULE_COUNT, &entry)) {\n";
+    out << "        fprintf(stderr, \"KRTDLRecomp: failed to map NSO modules from '%s'\\n\", game_path);\n";
     out << "        fprintf(stderr, \"Usage: %s <ExeFS-dir-or-main-NSO>\\n\", argv[0]);\n";
     out << "        return 1;\n";
     out << "    }\n";
@@ -1251,13 +1658,29 @@ bool Generator::WriteMainEntryPoint() {
     out << "            (unsigned long long)KRTDL_MAIN_LOAD_BASE,\n";
     out << "            (unsigned long long)entry);\n";
     out << "    fflush(stderr);\n\n";
-    out << "    // Call the main module entry function\n";
-    if (!entry_fn_name.empty()) {
-        out << "    " << entry_fn_name << "(&ctx);\n";
-    } else {
-        out << "    sr_cpu_execute(&ctx, 0, entry);\n";
-    }
-    out << "\n    fprintf(stderr, \"KRTDLRecomp: main entry returned\\n\");\n";
+    out << "    // Start rtld with X0=0 and the main thread handle in X1. rtld maps\n";
+    out << "    // modules, resolves symbols, and calls sdk nn::init::Start, which\n";
+    out << "    // runs nninitStartup, module init arrays, and nnMain.\n";
+    out << "    if (KRTDL_RTLD_ENTRY != 0) {\n";
+    out << "        ctx.x[0] = 0;\n";
+    out << "        ctx.x[1] = 1;\n";
+    out << "        fprintf(stderr, \"KRTDLRecomp: starting rtld at 0x%llx\\n\",\n";
+    out << "                (unsigned long long)KRTDL_RTLD_ENTRY);\n";
+    out << "        fflush(stderr);\n";
+    out << "        sr_cpu_execute(&ctx, 0, KRTDL_RTLD_ENTRY);\n";
+    out << "        fprintf(stderr, \"KRTDLRecomp: rtld returned (pc 0x%llx)\\n\",\n";
+    out << "                (unsigned long long)ctx.pc);\n";
+    out << "        fflush(stderr);\n";
+    out << "    }\n";
+    out << "    // Fallback: call the real main entry (DT_INIT, not the MOD0 header).\n";
+    out << "    ctx.sp = KRTDL_GUEST_STACK_BASE + KRTDL_GUEST_STACK_SIZE;\n";
+    out << "    ctx.x[0] = 0;\n";
+    out << "    ctx.x[1] = 1;\n";
+    out << "    fprintf(stderr, \"KRTDLRecomp: calling main entry at 0x%llx\\n\",\n";
+    out << "            (unsigned long long)entry);\n";
+    out << "    fflush(stderr);\n";
+    out << "    sr_cpu_execute(&ctx, 0, entry);\n";
+    out << "    fprintf(stderr, \"KRTDLRecomp: main entry returned\\n\");\n";
     out << "    sr_guest_memory_clear();\n";
     out << "    return 0;\n";
     out << "}\n";

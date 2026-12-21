@@ -64,6 +64,7 @@ private:
     bool ExtractNsoModules();
     bool AssignModuleLoadBases();
     bool LoadKflModules();
+    bool CollectReferencedExports();
     bool ProcessModule(const NsoModule& module);
     bool TranslateShaders();
     bool TranslateNvnCommands();
@@ -87,6 +88,9 @@ private:
     game::GameProfile profile_;
     game::LoadedGame loaded_game_;
     std::vector<NsoModule> modules_;
+    // Module-relative addresses of exported functions referenced by
+    // relocations in other modules (must become callable function entries).
+    std::unordered_map<std::string, std::vector<uint64_t>> referenced_exports_;
     bool keys_parsed_ = false;
 
     // Key storage

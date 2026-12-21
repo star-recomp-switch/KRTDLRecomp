@@ -62,6 +62,15 @@ void AppendHex(std::string& out, u64 v) {
 bool IsXRegConstant(const ir::Constant* c) {
     return c->type().id == ir::TypeId::U64 && c->value() < 31;
 }
+bool IsSpConstant(const ir::Constant* c) {
+    return c->type().id == ir::TypeId::Ptr && c->value() == 31;
+}
+bool IsScratchConstant(const ir::Constant* c) {
+    return c->type().id == ir::TypeId::Ptr && c->value() == 32;
+}
+bool IsZrConstant(const ir::Constant* c) {
+    return c->type().id == ir::TypeId::U64 && c->value() == 32;
+}
 bool IsFRegConstant(const ir::Constant* c) {
     return c->type().id == ir::TypeId::F32 && c->value() < 32;
 }
@@ -86,9 +95,38 @@ u64 NextTempId() {
 
 u64 RegIndex(const ir::Value* v) {
     if (auto* c = dynamic_cast<const ir::Constant*>(v)) {
+        if (IsSpConstant(c)) return 31;
         if (IsRegConstant(c)) return c->value();
     }
     return 0;
+}
+
+// Append a destination register write target ("ctx->x[N]" or "ctx->sp").
+void AppendDestReg(const ir::Value* v, std::string& out) {
+    if (auto* c = dynamic_cast<const ir::Constant*>(v)) {
+        if (IsSpConstant(c)) {
+            out.append("ctx->sp");
+            return;
+        }
+        if (IsScratchConstant(c)) {
+            out.append("ctx->sp_el0");
+            return;
+        }
+        if (IsZrConstant(c)) {
+            out.append("ctx->sp_el0");
+            return;
+        }
+    }
+    out.append("ctx->x[");
+    AppendDec(out, RegIndex(v));
+    out.push_back(']');
+}
+
+void AppendSignedLiteral(u64 value, std::string& out) {
+    const long long s = static_cast<long long>(static_cast<int64_t>(value));
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%lld", s);
+    out.append(buf);
 }
 
 // Append an exact-round-trip f32 literal, e.g. "(float)1.5", from raw bits.
@@ -112,10 +150,27 @@ void AppendF32BitsLiteral(u32 bits, std::string& out) {
 void Stringify(const ir::Value* v, std::string& out) {
     if (!v) { out.push_back('0'); return; }
     if (auto* c = dynamic_cast<const ir::Constant*>(v)) {
+        if (IsSpConstant(c)) {
+            out.append("ctx->sp");
+            return;
+        }
+        if (IsScratchConstant(c)) {
+            out.append("ctx->sp_el0");
+            return;
+        }
+        if (IsZrConstant(c)) {
+            out.push_back('0');
+            return;
+        }
         if (IsXRegConstant(c)) {
             out.append("ctx->x[");
             AppendDec(out, c->value());
             out.push_back(']');
+            return;
+        }
+        if (c->type().id == ir::TypeId::S32 ||
+            c->type().id == ir::TypeId::S64) {
+            AppendSignedLiteral(c->value(), out);
             return;
         }
         if (IsFRegConstant(c)) {
@@ -250,60 +305,163 @@ void AppendWrapped(const ir::Value* v, const char* cast, std::string& out) {
     out.append(")");
 }
 
-// RC-FIX-002: append an integer CMP NZCV assignment. Width is selected by
-// |is32|. All predicates are computed directly from the raw bit patterns:
-//   N = signed a < signed b
-//   Z = a == b          (width-masked)
-//   C = unsigned a >= unsigned b   (SUBS carry = NOT borrow)
-//   V = signed overflow of a - b, via the unsigned wrap result R:
-//       bit63/31 of ((a ^ b) & (a ^ R))
-// The subtraction is done in unsigned arithmetic, so there is no signed
-// integer-overflow UB.
+// Build a width-cast operand expression, optionally shifted or inverted.
+std::string BuildShiftedOperand(const ir::Value* v, bool is32, u64 shift_type,
+                                u64 shift_amount, bool invert) {
+    std::string e;
+    Stringify(v, e);
+    if (invert) e = "~(" + e + ")";
+    if (shift_type >= 4u && shift_type <= 11u) {
+        const bool sign = shift_type >= 8u;
+        const u64 kind = shift_type & 3u;
+        const char* cast;
+        if (kind == 0u) cast = sign ? "(int64_t)(int8_t)" : "(uint64_t)(uint8_t)";
+        else if (kind == 1u) cast = sign ? "(int64_t)(int16_t)" : "(uint64_t)(uint16_t)";
+        else if (kind == 2u) cast = sign ? "(int64_t)(int32_t)" : "(uint64_t)(uint32_t)";
+        else cast = sign ? "(int64_t)" : "(uint64_t)";
+        std::string r = std::string(cast) + "(" + e + ")";
+        if (shift_amount != 0u) {
+            r = "(" + r + " << ";
+            AppendDec(r, shift_amount);
+            r.push_back(')');
+        }
+        return r;
+    }
+    const char* ucast = is32 ? "(uint32_t)" : "(uint64_t)";
+    if (shift_type == 3u) {
+        std::string r = "sr_rt_ror((uint64_t)(" + e + "), ";
+        AppendDec(r, shift_amount);
+        r.append(", ");
+        AppendDec(r, is32 ? 32u : 64u);
+        r.push_back(')');
+        return r;
+    }
+    if (shift_type == 2u) {
+        std::string r = std::string(is32 ? "(int32_t)" : "(int64_t)") +
+                        "(" + e + ")";
+        if (shift_amount != 0u) {
+            r = "(" + r + " >> ";
+            AppendDec(r, shift_amount);
+            r.push_back(')');
+        }
+        return r;
+    }
+    std::string r = std::string(ucast) + "(" + e + ")";
+    if (shift_type == 0u && shift_amount != 0u) {
+        r = "(" + r + " << ";
+        AppendDec(r, shift_amount);
+        r.push_back(')');
+    } else if (shift_type == 1u) {
+        r = "(" + r + " >> ";
+        AppendDec(r, shift_amount);
+        r.push_back(')');
+    }
+    return r;
+}
+
+// Build an address expression from a base value and optional offset or
+// register-index operands (index, shift amount, extend kind).
+void BuildAddressExpr(const ir::Value* base, const ir::Value* extra0,
+                      const ir::Value* extra1, const ir::Value* extra2,
+                      std::string& out) {
+    std::string b;
+    Stringify(base, b);
+    if (!extra0) {
+        out.append(b);
+        return;
+    }
+    bool is_index = false;
+    if (auto* c = dynamic_cast<const ir::Constant*>(extra0)) {
+        if (c->type().id == ir::TypeId::U64 && c->value() < 31) is_index = true;
+    }
+    if (is_index) {
+        std::string idx;
+        Stringify(extra0, idx);
+        u64 shift = 0, extend = 0;
+        if (auto* c = dynamic_cast<const ir::Constant*>(extra1)) shift = c->value();
+        if (auto* c = dynamic_cast<const ir::Constant*>(extra2)) extend = c->value();
+        if (extend == 1u) {
+            idx = "((uint64_t)(uint32_t)(" + idx + "))";
+        } else if (extend == 2u) {
+            idx = "((uint64_t)(int64_t)(int32_t)(" + idx + "))";
+        }
+        if (shift != 0u) {
+            idx = "(" + idx + " << ";
+            AppendDec(idx, shift);
+            idx.push_back(')');
+        }
+        out.append("(");
+        out.append(b);
+        out.append(" + ");
+        out.append(idx);
+        out.push_back(')');
+        return;
+    }
+    std::string off;
+    Stringify(extra0, off);
+    out.append("(");
+    out.append(b);
+    out.append(" + (");
+    out.append(off);
+    out.append("))");
+}
+
+// Emit setting NZCV for SUBS (kind 0), ADDS/CMN (kind 1), or ANDS/TST
+// (kind 2). Operands are C expression strings already width-cast where needed.
+void EmitIntegerCompareNZCVExpr(const std::string& lhs,
+                                const std::string& rhs, bool is32, u64 kind,
+                                std::string& out) {
+    const char* ucast = is32 ? "(uint32_t)" : "(uint64_t)";
+    const char* scast = is32 ? "(int32_t)" : "(int64_t)";
+    const char* sbit = is32 ? "31" : "63";
+    const std::string a = std::string(ucast) + "(" + lhs + ")";
+    const std::string b = std::string(ucast) + "(" + rhs + ")";
+    std::string r;
+    if (kind == 1u) {
+        r = "(" + a + " + " + b + ")";
+    } else if (kind == 2u) {
+        r = "(" + a + " & " + b + ")";
+    } else {
+        r = "(" + a + " - " + b + ")";
+    }
+    const std::string n = "((uint32_t)(" + std::string(scast) + "(" + r + ") < 0))";
+    const std::string z = "((uint32_t)(" + r + " == 0))";
+    if (kind == 2u) {
+        out.append("ctx->nzcv = (uint32_t)((");
+        out.append(n);
+        out.append(" << 31) | (");
+        out.append(z);
+        out.append(" << 30));");
+        return;
+    }
+    const std::string c = (kind == 1u)
+        ? "((uint32_t)(" + r + " < " + a + "))"
+        : "((uint32_t)(" + a + " >= " + b + "))";
+    std::string v;
+    if (kind == 1u) {
+        v = "((uint32_t)((((~(" + a + " ^ " + b + ")) & (" + a +
+            " ^ " + r + ")) >> " + sbit + ") & 1u))";
+    } else {
+        v = "((uint32_t)((((" + a + " ^ " + b + ") & (" + a +
+            " ^ " + r + ")) >> " + sbit + ") & 1u))";
+    }
+    out.append("ctx->nzcv = (uint32_t)((");
+    out.append(n);
+    out.append(" << 31) | (");
+    out.append(z);
+    out.append(" << 30) | (");
+    out.append(c);
+    out.append(" << 29) | (");
+    out.append(v);
+    out.append(" << 28));");
+}
+
 void EmitIntegerCompareNZCV(const ir::Value* a, const ir::Value* b,
                             bool is32, std::string& out) {
-    const char* s_cast = is32 ? "(int32_t)" : "(int64_t)";
-    const char* u_cast = is32 ? "(uint32_t)" : "(uint64_t)";
-    const int sign_bit = is32 ? 31 : 63;
-
-    out.append("ctx->nzcv = (uint32_t)(");
-
-    // N
-    out.append("((uint32_t)(");
-    AppendWrapped(a, s_cast, out);
-    out.append(" < ");
-    AppendWrapped(b, s_cast, out);
-    out.append(") << 31) | ");
-
-    // Z
-    out.append("((uint32_t)(");
-    AppendWrapped(a, u_cast, out);
-    out.append(" == ");
-    AppendWrapped(b, u_cast, out);
-    out.append(") << 30) | ");
-
-    // C
-    out.append("((uint32_t)(");
-    AppendWrapped(a, u_cast, out);
-    out.append(" >= ");
-    AppendWrapped(b, u_cast, out);
-    out.append(") << 29) | ");
-
-    // V = ((a ^ b) & (a ^ (a - b))) >> sign_bit
-    out.append("((uint32_t)(((");
-    AppendWrapped(a, u_cast, out);
-    out.append(" ^ ");
-    AppendWrapped(b, u_cast, out);
-    out.append(") & (");
-    AppendWrapped(a, u_cast, out);
-    out.append(" ^ (");
-    AppendWrapped(a, u_cast, out);
-    out.append(" - ");
-    AppendWrapped(b, u_cast, out);
-    out.append("))) >> ");
-    char buf[8];
-    std::snprintf(buf, sizeof(buf), "%d", sign_bit);
-    out.append(buf);
-    out.append(") << 28));");
+    std::string lhs, rhs;
+    Stringify(a, lhs);
+    Stringify(b, rhs);
+    EmitIntegerCompareNZCVExpr(lhs, rhs, is32, 0u, out);
 }
 
 // RC-FP-002: append the C boolean expression for an ARM B.cond condition code
@@ -408,23 +566,14 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
                 out.append("], sr_i));");
                 return;
             }
-            const ir::Value* left;
-            const ir::Value* right;
             if (isf32 || isf64) {
-                left = ops.size() > 1 ? ops[1] : nullptr;
-                right = ops.size() > 2 ? ops[2] : nullptr;
-            } else {
-                left = op0;
-                right = op1;
-            }
-            const char* sym;
-            if (i->opcode() == Opcode::Add) sym = " + ";
-            else if (i->opcode() == Opcode::Sub) sym = " - ";
-            else if (i->opcode() == Opcode::Div) sym = " / ";
-            else sym = " * ";
-
-            if (isf32 || isf64) {
-                // Scalar S/D write: low result via the helper, upper bits zeroed.
+                const ir::Value* left = ops.size() > 1 ? ops[1] : nullptr;
+                const ir::Value* right = ops.size() > 2 ? ops[2] : nullptr;
+                const char* sym;
+                if (i->opcode() == Opcode::Add) sym = " + ";
+                else if (i->opcode() == Opcode::Sub) sym = " - ";
+                else if (i->opcode() == Opcode::Div) sym = " / ";
+                else sym = " * ";
                 out.append(isf32 ? "sr_v_set_s(&ctx->v[" : "sr_v_set_d(&ctx->v[");
                 AppendDec(out, rd);
                 out.append("], ");
@@ -434,12 +583,103 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
                 out.append(");");
                 return;
             }
+            if (ops.size() >= 3) {
+                const bool is32 = tid == ir::TypeId::U32;
+                std::string lhs =
+                    BuildShiftedOperand(op1, is32, 0, 0, false);
+                std::string rhs =
+                    (i->opcode() == Opcode::Mul || i->opcode() == Opcode::Div)
+                        ? BuildShiftedOperand(op2, is32, 0, 0, false)
+                        : BuildShiftedOperand(
+                              op2, is32,
+                              ops.size() >= 6
+                                  ? static_cast<u64>(
+                                        dynamic_cast<const ir::Constant*>(ops[3])->value())
+                                  : 0u,
+                              ops.size() >= 6
+                                  ? static_cast<u64>(
+                                        dynamic_cast<const ir::Constant*>(ops[4])->value())
+                                  : 0u,
+                              ops.size() >= 6 &&
+                                  dynamic_cast<const ir::Constant*>(ops[5])->value() != 0);
+                u64 longmul_mode = 0;
+                if (i->opcode() == Opcode::Mul && ops.size() >= 6) {
+                    if (auto* mc = dynamic_cast<const ir::Constant*>(ops[5]))
+                        longmul_mode = mc->value();
+                }
+                if (longmul_mode == 1u) {
+                    lhs = "((uint64_t)(uint32_t)(" + lhs + "))";
+                    rhs = "((uint64_t)(uint32_t)(" + rhs + "))";
+                } else if (longmul_mode == 2u) {
+                    lhs = "((uint64_t)(int64_t)(int32_t)(" + lhs + "))";
+                    rhs = "((uint64_t)(int64_t)(int32_t)(" + rhs + "))";
+                }
+                std::string expr;
+                bool signed_div = false;
+                if (i->opcode() == Opcode::Div && ops.size() >= 4) {
+                    if (auto* sc = dynamic_cast<const ir::Constant*>(ops[3]))
+                        signed_div = sc->value() != 0;
+                }
+                if (i->opcode() == Opcode::Add) {
+                    expr = "(" + lhs + " + " + rhs + ")";
+                } else if (i->opcode() == Opcode::Sub) {
+                    expr = "(" + lhs + " - " + rhs + ")";
+                } else if (i->opcode() == Opcode::Mul) {
+                    if (ops.size() >= 4 && op2) {
+                        std::string addend =
+                            BuildShiftedOperand(ops[3], is32, 0, 0, false);
+                        bool subtract = false;
+                        if (ops.size() >= 5) {
+                            if (auto* sc = dynamic_cast<const ir::Constant*>(ops[4]))
+                                subtract = sc->value() != 0;
+                        }
+                        if (subtract) {
+                            expr = "(" + addend + " - (" + lhs + " * " + rhs + "))";
+                        } else {
+                            expr = "(" + lhs + " * " + rhs + " + " + addend + ")";
+                        }
+                    } else {
+                        expr = "(" + lhs + " * " + rhs + ")";
+                    }
+                } else if (signed_div) {
+                    if (is32) {
+                        expr = "((uint32_t)(" + rhs +
+                               ") == 0 ? 0 : ((uint32_t)(" + rhs +
+                               ") == 0xFFFFFFFFu ? ((uint64_t)(uint32_t)(0u - (uint32_t)(" +
+                               lhs + "))) : ((uint64_t)(uint32_t)((int32_t)(" + lhs +
+                               ") / (int32_t)(" + rhs + ")))))";
+                    } else {
+                        expr = "((" + rhs +
+                               ") == 0 ? 0 : ((" + rhs +
+                               ") == UINT64_MAX ? ((uint64_t)(0ULL - (uint64_t)(" +
+                               lhs + "))) : (uint64_t)((int64_t)(" + lhs +
+                               ") / (int64_t)(" + rhs + "))))";
+                    }
+                } else {
+                    expr = "((" + rhs + ") == 0 ? 0 : ((" + lhs + ") / (" +
+                           rhs + ")))";
+                }
+                AppendDestReg(op0, out);
+                out.append(" = ");
+                if (is32) out.append("(uint64_t)(uint32_t)(");
+                else out.append("(uint64_t)(");
+                out.append(expr);
+                out.push_back(')');
+                out.push_back(';');
+                return;
+            }
+            // Legacy in-place two-operand form.
+            const char* sym;
+            if (i->opcode() == Opcode::Add) sym = " + ";
+            else if (i->opcode() == Opcode::Sub) sym = " - ";
+            else if (i->opcode() == Opcode::Div) sym = " / ";
+            else sym = " * ";
             out.append("ctx->x[");
             AppendDec(out, rd);
             out.append("] = ");
-            Stringify(left, out);
+            Stringify(op0, out);
             out.append(sym);
-            Stringify(right, out);
+            Stringify(op1, out);
             out.push_back(';');
             return;
         }
@@ -483,10 +723,15 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
                 out.append(");");
                 return;
             }
-            out.append("ctx->x[");
-            AppendDec(out, RegIndex(op0));
-            out.append("] = ");
-            Stringify(op1, out);
+            AppendDestReg(op0, out);
+            out.append(" = ");
+            if (dtid == ir::TypeId::U32) {
+                out.append("(uint64_t)(uint32_t)(");
+                Stringify(op1, out);
+                out.append(")");
+            } else {
+                Stringify(op1, out);
+            }
             out.push_back(';');
             return;
         }
@@ -547,14 +792,34 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             return;
         }
         case Opcode::Select: {
-            // RC-FP-004: FCSEL. Operands {dst, U32 cond, if_true, if_false}.
+            // FP FCSEL: {dst, U32 cond, if_true, if_false}. Integer CSEL
+            // uses the same operand shape with instruction type U32/U64.
             const ir::Value* op2 = ops.size() > 2 ? ops[2] : nullptr;
             const ir::Value* op3 = ops.size() > 3 ? ops[3] : nullptr;
-            const bool to_d =
-                op0 && op0->type().id == ir::TypeId::F64;
             u64 cond = 0;
             if (auto* cc = dynamic_cast<const ir::Constant*>(op1))
                 cond = cc->value();
+            if (i->type().id == ir::TypeId::U64 ||
+                i->type().id == ir::TypeId::U32) {
+                const bool is32 = i->type().id == ir::TypeId::U32;
+                std::string expr;
+                expr.append("(");
+                AppendCondExpr(cond, expr);
+                expr.append(") ? (");
+                expr.append(BuildShiftedOperand(op2, is32, 0, 0, false));
+                expr.append(") : (");
+                expr.append(BuildShiftedOperand(op3, is32, 0, 0, false));
+                expr.append(")");
+                AppendDestReg(op0, out);
+                out.append(" = ");
+                if (is32) out.append("(uint64_t)(uint32_t)(");
+                else out.append("(uint64_t)(");
+                out.append(expr);
+                out.append(");");
+                return;
+            }
+            const bool to_d =
+                op0 && op0->type().id == ir::TypeId::F64;
             out.append(to_d ? "sr_v_set_d(&ctx->v[" : "sr_v_set_s(&ctx->v[");
             AppendDec(out, RegIndex(op0));
             out.append("], (");
@@ -617,76 +882,229 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             return;
         }
         case Opcode::And:
-            out.append("ctx->x["); AppendDec(out, rd); out.append("] = ");
-            Stringify(op0, out); out.append(" & "); Stringify(op1, out); out.push_back(';');
-            return;
         case Opcode::Or:
+        case Opcode::Xor: {
+            const char* sym = i->opcode() == Opcode::And ? " & "
+                            : i->opcode() == Opcode::Or  ? " | "
+                                                         : " ^ ";
+            if (ops.size() >= 3) {
+                const bool is32 = i->type().id == ir::TypeId::U32;
+                const std::string lhs =
+                    BuildShiftedOperand(op1, is32, 0, 0, false);
+                u64 st = 0, sa = 0;
+                bool inv = false;
+                if (ops.size() >= 6) {
+                    if (auto* c = dynamic_cast<const ir::Constant*>(ops[3])) st = c->value();
+                    if (auto* c = dynamic_cast<const ir::Constant*>(ops[4])) sa = c->value();
+                    if (auto* c = dynamic_cast<const ir::Constant*>(ops[5])) inv = c->value() != 0;
+                }
+                const std::string rhs = BuildShiftedOperand(op2, is32, st, sa, inv);
+                const std::string expr = "(" + lhs + sym + rhs + ")";
+                AppendDestReg(op0, out);
+                out.append(" = ");
+                if (is32) out.append("(uint64_t)(uint32_t)(");
+                else out.append("(uint64_t)(");
+                out.append(expr);
+                out.append(");");
+                return;
+            }
             out.append("ctx->x["); AppendDec(out, rd); out.append("] = ");
-            Stringify(op0, out); out.append(" | "); Stringify(op1, out); out.push_back(';');
+            Stringify(op0, out); out.append(sym); Stringify(op1, out); out.push_back(';');
             return;
-        case Opcode::Xor:
-            out.append("ctx->x["); AppendDec(out, rd); out.append("] = ");
-            Stringify(op0, out); out.append(" ^ "); Stringify(op1, out); out.push_back(';');
-            return;
-        case Opcode::Not:
+        }
+        case Opcode::Not: {
+            if (ops.size() >= 2) {
+                const bool is32 = i->type().id == ir::TypeId::U32;
+                const std::string src = BuildShiftedOperand(op1, is32, 0, 0, false);
+                AppendDestReg(op0, out);
+                out.append(" = ");
+                if (is32) out.append("(uint64_t)(uint32_t)(~");
+                else out.append("(uint64_t)(~");
+                out.append(src);
+                out.append(");");
+                return;
+            }
             out.append("ctx->x["); AppendDec(out, rd); out.append("] = ~");
             Stringify(op0, out); out.push_back(';');
             return;
+        }
         case Opcode::Shl:
-            out.append("ctx->x["); AppendDec(out, rd); out.append("] = ");
-            Stringify(op0, out); out.append(" << "); Stringify(op1, out); out.push_back(';');
-            return;
         case Opcode::Shr:
-            out.append("ctx->x["); AppendDec(out, rd); out.append("] = (uint64_t)");
-            Stringify(op0, out); out.append(" >> "); Stringify(op1, out); out.push_back(';');
+        case Opcode::Sar: {
+            if (ops.size() >= 3) {
+                const bool is32 = i->type().id == ir::TypeId::U32;
+                const std::string src =
+                    BuildShiftedOperand(op1, is32, 0, 0, false);
+                u64 amt_val = 0;
+                bool const_amt = false;
+                if (auto* ac = dynamic_cast<const ir::Constant*>(op2)) {
+                    if (!IsRegConstant(ac) && !IsSpConstant(ac) &&
+                        !IsScratchConstant(ac) && !IsZrConstant(ac) &&
+                        !IsSignedIntRegConstant(ac)) {
+                        const_amt = true;
+                        amt_val = ac->value();
+                    }
+                }
+                std::string amt;
+                if (const_amt) {
+                    AppendDec(amt, amt_val);
+                } else {
+                    amt = "((uint64_t)(";
+                    Stringify(op2, amt);
+                    amt += ") & ";
+                    AppendDec(amt, is32 ? 31u : 63u);
+                    amt += ")";
+                }
+                std::string expr;
+                if (i->opcode() == Opcode::Shl) {
+                    expr = "(" + src + " << " + amt + ")";
+                } else if (i->opcode() == Opcode::Shr) {
+                    expr = "(" + src + " >> " + amt + ")";
+                } else {
+                    expr = "(((int" + std::string(is32 ? "32_t)" : "64_t)") +
+                           src + ") >> " + amt + ")";
+                }
+                AppendDestReg(op0, out);
+                out.append(" = ");
+                if (is32) out.append("(uint64_t)(uint32_t)(");
+                else out.append("(uint64_t)(");
+                out.append(expr);
+                out.append(");");
+                return;
+            }
+            out.append("ctx->x["); AppendDec(out, rd); out.append("] = ");
+            if (i->opcode() == Opcode::Shl) {
+                Stringify(op0, out); out.append(" << "); Stringify(op1, out);
+            } else if (i->opcode() == Opcode::Shr) {
+                out.append("(uint64_t)"); Stringify(op0, out);
+                out.append(" >> "); Stringify(op1, out);
+            } else {
+                out.append("(int64_t)"); Stringify(op0, out);
+                out.append(" >> "); Stringify(op1, out);
+            }
+            out.push_back(';');
             return;
-        case Opcode::Sar:
-            out.append("ctx->x["); AppendDec(out, rd); out.append("] = (int64_t)");
-            Stringify(op0, out); out.append(" >> "); Stringify(op1, out); out.push_back(';');
-            return;
+        }
         case Opcode::Load: {
             const ir::TypeId ltid = i->type().id;
             const bool lf32 = ltid == ir::TypeId::F32;
             const bool lf64 = ltid == ir::TypeId::F64;
-            u64 rt = RegIndex(op0);
+            if (ops.size() == 1) {
+                // Legacy single-operand form: LDR Xt, [Xt].
+                const u64 rt = RegIndex(op0);
+                out.append("ctx->x["); AppendDec(out, rt);
+                out.append("] = sr_rt_load(ctx, ");
+                Stringify(op0, out);
+                out.append(", 8, 0);");
+                return;
+            }
+            const ir::Value* dst = op0;
+            const u64 rt = RegIndex(dst);
+            std::string addr;
+            const bool extended_form = ops.size() >= 8;
+            BuildAddressExpr(op1, ops.size() > 2 ? ops[2] : nullptr,
+                             ops.size() > 3 ? ops[3] : nullptr,
+                             ops.size() > 4 ? ops[4] : nullptr, addr);
             if (lf32) {
                 out.append("sr_v_set_s(&ctx->v["); AppendDec(out, rt);
-                out.append("], *(float*)sr_rt_guest_to_host(ctx, ");
-                Stringify(op0, out); out.append(", 4, 0));");
+                out.append("], sr_rt_load_f32(ctx, "); out.append(addr);
+                out.append("));");
                 return;
             }
             if (lf64) {
                 out.append("sr_v_set_d(&ctx->v["); AppendDec(out, rt);
-                out.append("], *(double*)sr_rt_guest_to_host(ctx, ");
-                Stringify(op0, out); out.append(", 8, 0));");
+                out.append("], sr_rt_load_f64(ctx, "); out.append(addr);
+                out.append("));");
                 return;
             }
-            out.append("ctx->x["); AppendDec(out, rt);
-            out.append("] = *(uint64_t*)sr_rt_guest_to_host(ctx, ");
-            Stringify(op0, out); out.append(", 8, 0);");
+            if (ltid == ir::TypeId::V128) {
+                out.append("ctx->v["); AppendDec(out, rt);
+                out.append("].low = sr_rt_load(ctx, "); out.append(addr);
+                out.append(", 8, 0); ctx->v["); AppendDec(out, rt);
+                out.append("].high = sr_rt_load(ctx, ("); out.append(addr);
+                out.append(") + 8, 8, 0);");
+                return;
+            }
+            u32 size = 8, sign = 0;
+            bool d32 = false;
+            if (extended_form) {
+                if (auto* c = dynamic_cast<const ir::Constant*>(ops[5])) size = static_cast<u32>(c->value());
+                if (auto* c = dynamic_cast<const ir::Constant*>(ops[6])) sign = static_cast<u32>(c->value());
+                if (auto* c = dynamic_cast<const ir::Constant*>(ops[7])) d32 = c->value() == 0u ? false : true;
+                if (ltid == ir::TypeId::S32 || ltid == ir::TypeId::U32) d32 = true;
+            } else {
+                switch (ltid) {
+                    case ir::TypeId::U8:  size = 1; break;
+                    case ir::TypeId::U16: size = 2; break;
+                    case ir::TypeId::U32: size = 4; break;
+                    case ir::TypeId::S8:  size = 1; sign = 1; break;
+                    case ir::TypeId::S16: size = 2; sign = 1; break;
+                    case ir::TypeId::S32: size = 4; sign = 1; break;
+                    default: size = 8; break;
+                }
+            }
+            AppendDestReg(dst, out);
+            out.append(" = ");
+            if (d32) out.append("(uint64_t)(uint32_t)(");
+            out.append("sr_rt_load(ctx, "); out.append(addr);
+            out.append(", "); AppendDec(out, size);
+            out.append(", "); AppendDec(out, sign);
+            out.push_back(')');
+            if (d32) out.push_back(')');
+            out.push_back(';');
             return;
         }
         case Opcode::Store: {
-            const ir::TypeId stid =
-                op1 ? op1->type().id : ir::TypeId::Void;
-            const bool vf32 = stid == ir::TypeId::F32;
-            const bool vf64 = stid == ir::TypeId::F64;
-            u64 rt = RegIndex(op1);
+            const ir::TypeId stid = i->type().id;
+            const ir::TypeId vtid =
+                (op1 && (op1->type().id == ir::TypeId::F32 ||
+                         op1->type().id == ir::TypeId::F64))
+                    ? op1->type().id : stid;
+            const bool vf32 = vtid == ir::TypeId::F32;
+            const bool vf64 = vtid == ir::TypeId::F64;
+            std::string addr;
+            BuildAddressExpr(op0, ops.size() > 2 ? ops[2] : nullptr,
+                             ops.size() > 3 ? ops[3] : nullptr,
+                             ops.size() > 4 ? ops[4] : nullptr, addr);
+            if (ops.size() < 2) {
+                out.append("sr_rt_store(ctx, "); out.append(addr);
+                out.append(", 0, 8);");
+                return;
+            }
+            const u64 rt = RegIndex(op1);
+            if (stid == ir::TypeId::V128 || vtid == ir::TypeId::V128) {
+                out.append("sr_rt_store(ctx, "); out.append(addr);
+                out.append(", ctx->v["); AppendDec(out, rt);
+                out.append("].low, 8); sr_rt_store(ctx, ("); out.append(addr);
+                out.append(") + 8, ctx->v["); AppendDec(out, rt);
+                out.append("].high, 8);");
+                return;
+            }
             if (vf32) {
-                out.append("*(float*)sr_rt_guest_to_host(ctx, ");
-                Stringify(op0, out); out.append(", 4, 1) = sr_v_get_s(&ctx->v[");
-                AppendDec(out, rt); out.append("]);");
+                out.append("sr_rt_store_f32(ctx, "); out.append(addr);
+                out.append(", sr_v_get_s(&ctx->v["); AppendDec(out, rt);
+                out.append("]));");
                 return;
             }
             if (vf64) {
-                out.append("*(double*)sr_rt_guest_to_host(ctx, ");
-                Stringify(op0, out); out.append(", 8, 1) = sr_v_get_d(&ctx->v[");
-                AppendDec(out, rt); out.append("]);");
+                out.append("sr_rt_store_f64(ctx, "); out.append(addr);
+                out.append(", sr_v_get_d(&ctx->v["); AppendDec(out, rt);
+                out.append("]));");
                 return;
             }
-            out.append("*(uint64_t*)sr_rt_guest_to_host(ctx, ");
-            Stringify(op0, out); out.append(", 8, 1) = ctx->x[");
-            AppendDec(out, rt); out.append("];");
+            u32 size = 8;
+            switch (stid) {
+                case ir::TypeId::U8:
+                case ir::TypeId::S8:  size = 1; break;
+                case ir::TypeId::U16:
+                case ir::TypeId::S16: size = 2; break;
+                case ir::TypeId::U32:
+                case ir::TypeId::S32: size = 4; break;
+                default: size = 8; break;
+            }
+            out.append("sr_rt_store(ctx, "); out.append(addr);
+            out.append(", (uint64_t)("); Stringify(op1, out);
+            out.append("), "); AppendDec(out, size); out.append(");");
             return;
         }
         case Opcode::Branch: {
@@ -711,16 +1129,47 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             // op1 = U64 target IR ordinal. Emit a NZCV test with a forward
             // goto; false falls through, matching ARM semantics.
             const auto* cc = dynamic_cast<const ir::Constant*>(op0);
-            if ((ops.size() == 2 || ops.size() == 3) && cc &&
+            if ((ops.size() == 2 || ops.size() == 3 || ops.size() == 4) && cc &&
                 cc->type().id == ir::TypeId::U32) {
                 u64 target = 0;
                 if (auto* tc = dynamic_cast<const ir::Constant*>(op1))
                     target = tc->value();
-                if (ops.size() == 3) {
-                    // CBZ (cond 0) / CBNZ (cond 1): op2 = Rt register index.
+                if (ops.size() == 4) {
+                    // TBZ (cond 2) / TBNZ (cond 3): op2 = Rt, op3 = bit index.
                     u64 rt = 31;
                     if (auto* rc = dynamic_cast<const ir::Constant*>(op2))
                         rt = rc->value();
+                    u64 bit = 0;
+                    if (auto* bc = dynamic_cast<const ir::Constant*>(ops[3]))
+                        bit = bc->value();
+                    const bool branch_if_zero = cc->value() == 2u;
+                    if (rt >= 31u) {
+                        if (branch_if_zero) {
+                            out.append("goto glabel");
+                            AppendDec(out, target);
+                            out.push_back(';');
+                        }
+                    } else {
+                        out.append("if (((ctx->x[");
+                        AppendDec(out, rt);
+                        out.append("] >> ");
+                        AppendDec(out, bit & 63u);
+                        out.append(branch_if_zero
+                                       ? ") & 1ULL) == 0) goto glabel"
+                                       : ") & 1ULL) != 0) goto glabel");
+                        AppendDec(out, target);
+                        out.push_back(';');
+                    }
+                    return;
+                }
+                if (ops.size() == 3) {
+                    // CBZ (cond 0) / CBNZ (cond 1): op2 = Rt register constant.
+                    u64 rt = 31;
+                    bool is32 = false;
+                    if (auto* rc = dynamic_cast<const ir::Constant*>(op2)) {
+                        rt = rc->value();
+                        is32 = rc->type().id == ir::TypeId::U32;
+                    }
                     const bool branch_if_zero = cc->value() == 0u;
                     if (rt >= 31u) {
                         if (branch_if_zero) {
@@ -729,7 +1178,7 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
                             out.push_back(';');
                         }
                     } else {
-                        out.append("if (ctx->x[");
+                        out.append(is32 ? "if ((uint32_t)ctx->x[" : "if (ctx->x[");
                         AppendDec(out, rt);
                         out.append(branch_if_zero ? "] == 0) goto glabel"
                                                  : "] != 0) goto glabel");
@@ -758,9 +1207,90 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             out.append("sr_rt_call(ctx, ");
             Stringify(op0, out); out.append(");");
             return;
+        case Opcode::TailCall: {
+            out.append("{ SrGuestFunction krdtl_next = sr_rt_resolve_target(ctx, ");
+            Stringify(op0, out);
+            out.append("); if (krdtl_next != 0) { __attribute__((musttail)) return krdtl_next(ctx); } return; }");
+            return;
+        }
+        case Opcode::CondTailCall: {
+            const auto* cc = dynamic_cast<const ir::Constant*>(op0);
+            const auto* tc = dynamic_cast<const ir::Constant*>(op1);
+            if (!cc || !tc) {
+                out.append("return;");
+                return;
+            }
+            const u64 target = tc->value();
+            auto emit_tail = [&]() {
+                out.append("{ SrGuestFunction krdtl_next = sr_rt_resolve_target(ctx, ");
+                AppendDec(out, target);
+                out.append("); if (krdtl_next != 0) { __attribute__((musttail)) return krdtl_next(ctx); } return; }");
+            };
+            if (ops.size() == 4) {
+                u64 rt = 31, bit = 0;
+                if (auto* rc = dynamic_cast<const ir::Constant*>(op2)) rt = rc->value();
+                if (auto* bc = dynamic_cast<const ir::Constant*>(ops[3])) bit = bc->value();
+                const bool branch_if_zero = cc->value() == 2u;
+                if (rt >= 31u) {
+                    if (branch_if_zero) {
+                        emit_tail();
+                        out.push_back(';');
+                    }
+                } else {
+                    out.append("if (((ctx->x[");
+                    AppendDec(out, rt);
+                    out.append("] >> ");
+                    AppendDec(out, bit & 63u);
+                    out.append(branch_if_zero ? ") & 1ULL) == 0) { "
+                                             : ") & 1ULL) != 0) { ");
+                    emit_tail();
+                    out.append(" }");
+                }
+                return;
+            }
+            if (ops.size() == 3) {
+                u64 rt = 31;
+                bool is32 = false;
+                if (auto* rc = dynamic_cast<const ir::Constant*>(op2)) {
+                    rt = rc->value();
+                    is32 = rc->type().id == ir::TypeId::U32;
+                }
+                const bool branch_if_zero = cc->value() == 0u;
+                if (rt >= 31u) {
+                    if (branch_if_zero) {
+                        emit_tail();
+                        out.push_back(';');
+                    }
+                } else {
+                    out.append(is32 ? "if ((uint32_t)ctx->x[" : "if (ctx->x[");
+                    AppendDec(out, rt);
+                    out.append(branch_if_zero ? "] == 0) { " : "] != 0) { ");
+                    emit_tail();
+                    out.append(" }");
+                }
+                return;
+            }
+            out.append("if (");
+            AppendCondExpr(cc->value(), out);
+            out.append(") { ");
+            emit_tail();
+            out.append(" }");
+            return;
+        }
         case Opcode::IndirectBranch: {
             u64 reg = RegIndex(op0);
-            out.append("sr_rt_call(ctx, ctx->x["); AppendDec(out, reg); out.append("]);");
+            bool link = true;
+            if (ops.size() >= 2) {
+                if (auto* c = dynamic_cast<const ir::Constant*>(ops[1]))
+                    link = c->value() != 0u;
+            }
+            if (link) {
+                out.append("sr_rt_call(ctx, ctx->x["); AppendDec(out, reg); out.append("]);");
+            } else {
+                out.append("{ SrGuestFunction krdtl_next = sr_rt_resolve_target(ctx, ctx->x[");
+                AppendDec(out, reg);
+                out.append("]); if (krdtl_next != 0) { __attribute__((musttail)) return krdtl_next(ctx); } return; }");
+            }
             return;
         }
         case Opcode::Cast:
@@ -777,7 +1307,27 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             const bool is_fp64 = ctid == ir::TypeId::F64;
             if (!is_fp32 && !is_fp64) {
                 const bool is32 = i->type().id == ir::TypeId::U32;
-                EmitIntegerCompareNZCV(op0, op1, is32, out);
+                u64 kind = 0, st = 0, sa = 0;
+                if (ops.size() >= 3) {
+                    if (auto* c = dynamic_cast<const ir::Constant*>(ops[2]))
+                        kind = c->value();
+                }
+                bool inv = false;
+                if (ops.size() >= 5) {
+                    if (auto* c = dynamic_cast<const ir::Constant*>(ops[3]))
+                        st = c->value();
+                    if (auto* c = dynamic_cast<const ir::Constant*>(ops[4]))
+                        sa = c->value();
+                }
+                if (ops.size() >= 6) {
+                    if (auto* c = dynamic_cast<const ir::Constant*>(ops[5]))
+                        inv = c->value() != 0u;
+                }
+                std::string lhs, rhs;
+                Stringify(op0, lhs);
+                if (st == 0u && sa == 0u && !inv) Stringify(op1, rhs);
+                else rhs = BuildShiftedOperand(op1, is32, st, sa, inv);
+                EmitIntegerCompareNZCVExpr(lhs, rhs, is32, kind, out);
                 return;
             }
             // RC-FP-002/003: FCMP S/D. Build NZCV directly from ordered C
@@ -807,6 +1357,52 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             out.append(" != ");
             FpStringify(op1, out, isd);
             out.append("))) << 28));");
+            return;
+        }
+        case Opcode::Ccmp: {
+            const bool is32 = i->type().id == ir::TypeId::U32;
+            u64 nzcv = 0, cond = 0, kind = 0;
+            if (ops.size() >= 5) {
+                if (auto* c = dynamic_cast<const ir::Constant*>(ops[2])) nzcv = c->value();
+                if (auto* c = dynamic_cast<const ir::Constant*>(ops[3])) cond = c->value();
+                if (auto* c = dynamic_cast<const ir::Constant*>(ops[4])) kind = c->value();
+            }
+            std::string lhs, rhs;
+            Stringify(op0, lhs);
+            Stringify(op1, rhs);
+            out.append("if (");
+            AppendCondExpr(cond, out);
+            out.append(") { ");
+            EmitIntegerCompareNZCVExpr(lhs, rhs, is32, kind, out);
+            out.append(" } else { ctx->nzcv = (uint32_t)(((uint32_t)(");
+            AppendDec(out, nzcv & 0xFu);
+            out.append(")) << 28); }");
+            return;
+        }
+        case Opcode::Rbit: {
+            const bool is32 = i->type().id == ir::TypeId::U32;
+            out.append(is32 ? "{ uint32_t sr_tmp = (uint32_t)("
+                            : "{ uint64_t sr_tmp = (uint64_t)(");
+            Stringify(op1, out);
+            out.append("); uint64_t sr_res = 0; for (int sr_i = 0; sr_i < ");
+            out.append(is32 ? "32" : "64");
+            out.append("; ++sr_i) { sr_res = (sr_res << 1) | (sr_tmp & 1u); sr_tmp >>= 1; } ");
+            AppendDestReg(op0, out);
+            out.append(" = sr_res; }");
+            return;
+        }
+        case Opcode::Clz: {
+            const bool is32 = i->type().id == ir::TypeId::U32;
+            out.append(is32 ? "{ uint32_t sr_val = (uint32_t)("
+                            : "{ uint64_t sr_val = (uint64_t)(");
+            Stringify(op1, out);
+            out.append("); ");
+            AppendDestReg(op0, out);
+            if (is32) {
+                out.append(" = (sr_val == 0 ? 32 : (uint64_t)__builtin_clz(sr_val)); }");
+            } else {
+                out.append(" = (sr_val == 0 ? 64 : (uint64_t)__builtin_clzll(sr_val)); }");
+            }
             return;
         }
         case Opcode::Convert: {
@@ -906,6 +1502,47 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
         case Opcode::Nop:
             out.append("/* nop */");
             return;
+        case Opcode::ReadSysReg: {
+            AppendDestReg(op0, out);
+            out.append(" = sr_rt_read_sysreg(ctx, (uint32_t)(");
+            Stringify(op1, out);
+            out.append("));");
+            return;
+        }
+        case Opcode::WriteSysReg: {
+            out.append("sr_rt_write_sysreg(ctx, (uint32_t)(");
+            Stringify(op0, out);
+            out.append("), ");
+            Stringify(op1, out);
+            out.append(");");
+            return;
+        }
+        case Opcode::MulHigh: {
+            bool is_signed = false;
+            if (ops.size() >= 4) {
+                if (auto* sc = dynamic_cast<const ir::Constant*>(ops[3]))
+                    is_signed = sc->value() != 0;
+            }
+            std::string lhs, rhs;
+            Stringify(op1, lhs);
+            Stringify(op2, rhs);
+            AppendDestReg(op0, out);
+            out.append(" = (uint64_t)((");
+            if (is_signed) {
+                out.append("(__int128)(int64_t)(");
+                out.append(lhs);
+                out.append(") * (int64_t)(");
+                out.append(rhs);
+                out.append(")) >> 64);");
+            } else {
+                out.append("(unsigned __int128)(uint64_t)(");
+                out.append(lhs);
+                out.append(") * (uint64_t)(");
+                out.append(rhs);
+                out.append(")) >> 64);");
+            }
+            return;
+        }
         case Opcode::Svc:
             out.append("sr_rt_handle_svc(ctx, ");
             Stringify(op0, out); out.append(");");

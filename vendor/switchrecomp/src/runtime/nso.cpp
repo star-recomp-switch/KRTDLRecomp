@@ -28,6 +28,12 @@ constexpr u64 DT_SYMTAB = 6;
 constexpr u64 DT_RELA = 7;
 constexpr u64 DT_RELASZ = 8;
 constexpr u64 DT_JMPREL = 23;
+constexpr u64 DT_INIT = 12;
+constexpr u64 DT_FINI = 13;
+constexpr u64 DT_INIT_ARRAY = 25;
+constexpr u64 DT_FINI_ARRAY = 26;
+constexpr u64 DT_INIT_ARRAYSZ = 27;
+constexpr u64 DT_FINI_ARRAYSZ = 28;
 constexpr u64 DT_GNU_HASH = 0x6FFFFEF5ULL;
 constexpr u64 DT_RELR = 0x24;
 constexpr u64 DT_RELRSZ = 0x23;
@@ -328,6 +334,13 @@ common::Result<NsoImage> ParseNso(common::span<const u8> data,
         img.needed.push_back(r.cstr(strtab + val));
         if (!r.ok) return common::Error{"NSO: bad DT_NEEDED"};
     }
+
+    if (dyn.count(DT_INIT)) img.dt_init = dyn[DT_INIT];
+    if (dyn.count(DT_FINI)) img.dt_fini = dyn[DT_FINI];
+    if (dyn.count(DT_INIT_ARRAY)) img.init_array_start = dyn[DT_INIT_ARRAY];
+    if (dyn.count(DT_INIT_ARRAYSZ)) img.init_array_size = dyn[DT_INIT_ARRAYSZ];
+    if (dyn.count(DT_FINI_ARRAY)) img.fini_array_start = dyn[DT_FINI_ARRAY];
+    if (dyn.count(DT_FINI_ARRAYSZ)) img.fini_array_size = dyn[DT_FINI_ARRAYSZ];
 
     // Symbols.
     const u64 nsyms = SymbolCount(r, dyn);

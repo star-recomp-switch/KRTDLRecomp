@@ -74,6 +74,23 @@ struct ConstantCache {
     Constant* dregs[32] = {};      // RC-FP-003: FP register d0..d31
     Constant* vregs[32] = {};      // SIMD stage 2: Vd vector (F32x4)
     Constant* small_imm[16] = {};  // cache immediates 0..15
+    Constant* sp_const = nullptr;
+    Constant* zr_const = nullptr;
+    Constant* scratch_const = nullptr;
+
+    // Register 31 as stack pointer, zero register, and codegen scratch slot.
+    Constant* Sp() {
+        if (!sp_const) sp_const = builder->CreateConstant(31, Type::Ptr());
+        return sp_const;
+    }
+    Constant* Zr() {
+        if (!zr_const) zr_const = builder->CreateConstant(32, Type::U64());
+        return zr_const;
+    }
+    Constant* Scratch() {
+        if (!scratch_const) scratch_const = builder->CreateConstant(32, Type::Ptr());
+        return scratch_const;
+    }
 
     Constant* Reg(u32 reg) {
         if (reg < 32 && regs[reg]) return regs[reg];
@@ -958,6 +975,926 @@ bool DecodeFadd4S(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
     return true;
 }
 
+// ---- Expanded integer / memory handlers ----
+
+Constant* LitConst(ConstantCache& cache, u64 value) {
+    if (value <= 0xFFFFFFFFULL)
+        return cache.builder->CreateConstant(value, Type::U32());
+    return cache.builder->CreateConstant(value, Type::U64());
+}
+Constant* SConst(ConstantCache& cache, s64 value) {
+    return cache.builder->CreateConstant(static_cast<u64>(value), Type::S64());
+}
+Constant* IReg(ConstantCache& cache, u32 reg, bool allow_sp) {
+    if (reg < 31) return cache.Reg(reg);
+    return allow_sp ? cache.Sp() : cache.Zr();
+}
+
+void EmitLoadExt(ConstantCache& cache, BasicBlock* bb, Value* dst,
+                 Value* base, Value* e0, Value* e1, Value* e2,
+                 u32 access_size, u32 sign, bool fp, bool is_f64,
+                 bool d32) {
+    if (!e0) e0 = LitConst(cache, 0);
+    if (!e1) e1 = LitConst(cache, 0);
+    if (!e2) e2 = LitConst(cache, 0);
+    Type ty;
+    if (fp) ty = is_f64 ? Type::F64() : Type::F32();
+    else if (d32) ty = sign ? Type::S32() : Type::U32();
+    else ty = sign ? Type::S64() : Type::U64();
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Load, ty,
+        {dst, base, e0, e1, e2, LitConst(cache, access_size),
+         LitConst(cache, sign), LitConst(cache, d32 ? 1u : 0u)}));
+}
+
+void EmitStoreExt(ConstantCache& cache, BasicBlock* bb, Value* base,
+                  Value* value, Value* e0, Value* e1, Value* e2, Type ty) {
+    if (!e0) e0 = LitConst(cache, 0);
+    if (!e1) e1 = LitConst(cache, 0);
+    if (!e2) e2 = LitConst(cache, 0);
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Store, ty, {base, value, e0, e1, e2}));
+}
+
+void EmitWriteback(ConstantCache& cache, BasicBlock* bb, Value* base,
+                   s64 offset) {
+    if (offset == 0) return;
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Add, Type::U64(), {base, base, SConst(cache, offset)}));
+}
+
+bool DecodeAddSubImmG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 op = ExtractBits(word, 30, 30);
+    u32 S = ExtractBits(word, 29, 29);
+    u32 sh = ExtractBits(word, 22, 22);
+    u32 imm12 = ExtractBits(word, 21, 10);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    u64 imm = static_cast<u64>(imm12) << (sh ? 12 : 0);
+    Type wty = sf ? Type::U64() : Type::U32();
+    Constant* immc = LitConst(cache, imm);
+    Constant* lhs = IReg(cache, rn, true);
+    Constant* dst = IReg(cache, rd, !S);
+    if (S) {
+        u32 kind = op ? 0u : 1u;
+        if (rd == 31) {
+            bb->Append(cache.builder->CreateInstruction(
+                Opcode::Compare, wty,
+                {lhs, immc, LitConst(cache, kind)}));
+            return true;
+        }
+        bb->Append(cache.builder->CreateInstruction(
+            Opcode::Compare, wty, {lhs, immc, LitConst(cache, kind)}));
+    }
+    Opcode o = op ? Opcode::Sub : Opcode::Add;
+    bb->Append(cache.builder->CreateInstruction(o, wty, {dst, lhs, immc}));
+    return true;
+}
+
+bool DecodeAddSubRegG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 op = ExtractBits(word, 30, 30);
+    u32 S = ExtractBits(word, 29, 29);
+    u32 shift = ExtractBits(word, 23, 22);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 imm6 = ExtractBits(word, 15, 10);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    if (shift == 3) return false;
+    Type wty = sf ? Type::U64() : Type::U32();
+    Constant* lhs = IReg(cache, rn, false);
+    Constant* rhs = IReg(cache, rm, false);
+    Constant* dst = IReg(cache, rd, false);
+    if (S) {
+        u32 kind = op ? 0u : 1u;
+        bb->Append(cache.builder->CreateInstruction(
+            Opcode::Compare, wty,
+            {lhs, rhs, LitConst(cache, kind), LitConst(cache, shift),
+             LitConst(cache, imm6)}));
+        if (rd == 31) return true;
+    }
+    Opcode o = op ? Opcode::Sub : Opcode::Add;
+    std::vector<Value*> ops = {dst, lhs, rhs};
+    if (shift != 0 || imm6 != 0) {
+        ops.push_back(LitConst(cache, shift));
+        ops.push_back(LitConst(cache, imm6));
+        ops.push_back(LitConst(cache, 0));
+    }
+    bb->Append(cache.builder->CreateInstruction(o, wty, ops));
+    return true;
+}
+
+bool DecodeLogicalRegG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 opc = ExtractBits(word, 30, 29);
+    u32 shift = ExtractBits(word, 23, 22);
+    u32 N = ExtractBits(word, 21, 21);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 imm6 = ExtractBits(word, 15, 10);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    if (shift == 3) return false;
+    Type wty = sf ? Type::U64() : Type::U32();
+    Constant* lhs = IReg(cache, rn, false);
+    Constant* rhs = IReg(cache, rm, false);
+    Constant* dst = IReg(cache, rd, false);
+    if (opc == 3) {
+        bb->Append(cache.builder->CreateInstruction(
+            Opcode::Compare, wty,
+            {lhs, rhs, LitConst(cache, 2), LitConst(cache, shift),
+             LitConst(cache, imm6), LitConst(cache, N)}));
+        if (rd == 31) return true;
+    }
+    Opcode o = (opc == 1) ? Opcode::Or : (opc == 2 ? Opcode::Xor : Opcode::And);
+    std::vector<Value*> ops = {dst, lhs, rhs};
+    if (shift != 0 || imm6 != 0 || N != 0) {
+        ops.push_back(LitConst(cache, shift));
+        ops.push_back(LitConst(cache, imm6));
+        ops.push_back(LitConst(cache, N));
+    }
+    bb->Append(cache.builder->CreateInstruction(o, wty, ops));
+    return true;
+}
+
+u64 DecodeLogicalMask(u32 N, u32 imms, u32 immr, u32 width, bool& ok) {
+    ok = true;
+    u32 combined = ((N & 1u) << 6) | ((~imms) & 0x3fu);
+    int len = -1;
+    for (int i = 6; i >= 0; --i) {
+        if (combined & (1u << i)) { len = i; break; }
+    }
+    if (len < 1) { ok = false; return 0; }
+    u32 esize = 1u << len;
+    if (esize > width) { ok = false; return 0; }
+    u32 levels = esize - 1;
+    u32 S = imms & levels;
+    u32 R = immr & levels;
+    u64 welem = (S + 1 >= 64) ? ~0ULL : ((1ULL << (S + 1)) - 1ULL);
+    u64 emask = (esize >= 64) ? ~0ULL : ((1ULL << esize) - 1ULL);
+    u32 rot = R % esize;
+    if (rot) welem = ((welem >> rot) | (welem << (esize - rot))) & emask;
+    u64 result = 0;
+    for (u32 sh = 0; sh < width; sh += esize) result |= welem << sh;
+    if (width < 64) result &= (1ULL << width) - 1ULL;
+    return result;
+}
+
+bool DecodeLogicalImmG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 opc = ExtractBits(word, 30, 29);
+    u32 N = ExtractBits(word, 22, 22);
+    u32 immr = ExtractBits(word, 21, 16);
+    u32 imms = ExtractBits(word, 15, 10);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    bool ok = false;
+    u32 width = sf ? 64u : 32u;
+    u64 mask = DecodeLogicalMask(N, imms, immr, width, ok);
+    if (!ok) return false;
+    Type wty = sf ? Type::U64() : Type::U32();
+    Constant* lhs = IReg(cache, rn, false);
+    Constant* immc = LitConst(cache, mask);
+    Constant* dst = IReg(cache, rd, false);
+    if (opc == 3) {
+        bb->Append(cache.builder->CreateInstruction(
+            Opcode::Compare, wty,
+            {lhs, immc, LitConst(cache, 2)}));
+        if (rd == 31) return true;
+    }
+    Opcode o = (opc == 1) ? Opcode::Or : (opc == 2 ? Opcode::Xor : Opcode::And);
+    bb->Append(cache.builder->CreateInstruction(o, wty, {dst, lhs, immc}));
+    return true;
+}
+
+bool DecodeMoveWideG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 opc = ExtractBits(word, 30, 29);
+    u32 hw = ExtractBits(word, 22, 21);
+    u32 imm16 = ExtractBits(word, 20, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    if (opc == 1) return false;
+    Type wty = sf ? Type::U64() : Type::U32();
+    u64 widthmask = sf ? ~0ULL : 0xFFFFFFFFULL;
+    u64 val = static_cast<u64>(imm16) << (hw * 16);
+    Constant* dst = IReg(cache, rd, false);
+    if (opc == 2) {
+        bb->Append(cache.builder->CreateInstruction(
+            Opcode::Mov, wty, {dst, LitConst(cache, val)}));
+    } else if (opc == 0) {
+        u64 out = (~val) & widthmask;
+        bb->Append(cache.builder->CreateInstruction(
+            Opcode::Mov, wty, {dst, LitConst(cache, out)}));
+    } else {
+        u64 mask = (~(0xFFFFULL << (hw * 16))) & widthmask;
+        bb->Append(cache.builder->CreateInstruction(
+            Opcode::And, wty, {dst, dst, LitConst(cache, mask)}));
+        bb->Append(cache.builder->CreateInstruction(
+            Opcode::Or, wty, {dst, dst, LitConst(cache, val)}));
+    }
+    return true;
+}
+
+bool DecodeBitfieldG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 opc = ExtractBits(word, 30, 29);
+    u32 immr = ExtractBits(word, 21, 16);
+    u32 imms = ExtractBits(word, 15, 10);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    if (opc == 3) return false;
+    u32 width = sf ? 64u : 32u;
+    Type wty = sf ? Type::U64() : Type::U32();
+    Constant* src = IReg(cache, rn, false);
+    Constant* dst = IReg(cache, rd, false);
+    auto emit1 = [&](Opcode op, Value* a, Value* b) {
+        bb->Append(cache.builder->CreateInstruction(op, wty, {dst, a, b}));
+    };
+    if (opc == 2) {  // UBFM
+        if (imms >= immr) {
+            u32 shift = immr;
+            u32 len = imms - immr + 1;
+            if (len >= width) {
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Mov, wty, {dst, src}));
+            } else {
+                Value* cur = src;
+                if (shift != 0) {
+                    emit1(Opcode::Shr, src, LitConst(cache, shift));
+                    cur = dst;
+                }
+                u64 mask = (1ULL << len) - 1ULL;
+                emit1(Opcode::And, cur, LitConst(cache, mask));
+            }
+        } else {
+            u32 shift = width - immr;
+            if (imms + 1 == immr) {
+                if (shift == 0) bb->Append(cache.builder->CreateInstruction(Opcode::Mov, wty, {dst, src}));
+                else emit1(Opcode::Shl, src, LitConst(cache, shift));
+            } else {
+                u32 len = imms + 1;
+                emit1(Opcode::Shl, src, LitConst(cache, shift));
+                if (len < width) {
+                    u64 mask = ((1ULL << len) - 1ULL) << shift;
+                    emit1(Opcode::And, dst, LitConst(cache, mask));
+                }
+            }
+        }
+        return true;
+    }
+    if (opc == 0) {  // SBFM
+        if (imms >= immr) {
+            if (imms == width - 1) {
+                if (immr == 0) bb->Append(cache.builder->CreateInstruction(Opcode::Mov, wty, {dst, src}));
+                else emit1(Opcode::Sar, src, LitConst(cache, immr));
+            } else {
+                u32 lshift = width - 1 - imms;
+                u32 rshift = lshift + immr;
+                emit1(Opcode::Shl, src, LitConst(cache, lshift));
+                emit1(Opcode::Sar, dst, LitConst(cache, rshift));
+            }
+        } else {
+            u32 lsb = width - immr;
+            u32 len = imms + 1;
+            Constant* scratch = cache.Scratch();
+            bb->Append(cache.builder->CreateInstruction(Opcode::Mov, wty, {scratch, src}));
+            if (len < width) {
+                u32 sh = width - len;
+                bb->Append(cache.builder->CreateInstruction(Opcode::Shl, wty, {scratch, scratch, LitConst(cache, sh)}));
+                bb->Append(cache.builder->CreateInstruction(Opcode::Sar, wty, {scratch, scratch, LitConst(cache, sh)}));
+            }
+            if (lsb == 0) bb->Append(cache.builder->CreateInstruction(Opcode::Mov, wty, {dst, scratch}));
+            else bb->Append(cache.builder->CreateInstruction(Opcode::Shl, wty, {dst, scratch, LitConst(cache, lsb)}));
+        }
+        return true;
+    }
+    // BFM
+    u32 lsb = 0, len = 0;
+    if (imms >= immr) {
+        lsb = immr;
+        len = imms - immr + 1;
+    } else {
+        lsb = width - immr;
+        len = imms + 1;
+    }
+    u64 widthmask = sf ? ~0ULL : 0xFFFFFFFFULL;
+    u64 field = (len >= 64) ? ~0ULL : ((1ULL << len) - 1ULL);
+    u64 mask = (field << lsb) & widthmask;
+    Constant* scratch = cache.Scratch();
+    bb->Append(cache.builder->CreateInstruction(Opcode::Mov, wty, {scratch, dst}));
+    bb->Append(cache.builder->CreateInstruction(Opcode::And, wty, {scratch, scratch, LitConst(cache, (~mask) & widthmask)}));
+    bb->Append(cache.builder->CreateInstruction(Opcode::Shl, wty, {dst, src, LitConst(cache, lsb)}));
+    bb->Append(cache.builder->CreateInstruction(Opcode::And, wty, {dst, dst, LitConst(cache, mask)}));
+    bb->Append(cache.builder->CreateInstruction(Opcode::Or, wty, {dst, dst, scratch}));
+    return true;
+}
+
+bool DecodeCondSelectG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 op = ExtractBits(word, 30, 30);
+    u32 cond = ExtractBits(word, 15, 12);
+    u32 bit10 = ExtractBits(word, 10, 10);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    Type wty = sf ? Type::U64() : Type::U32();
+    Constant* dst = IReg(cache, rd, false);
+    Constant* rn_c = IReg(cache, rn, false);
+    Constant* rm_c = IReg(cache, rm, false);
+    Value* false_val = rm_c;
+    if (op != 0 || bit10 != 0) {
+        Constant* scratch = cache.Scratch();
+        bb->Append(cache.builder->CreateInstruction(Opcode::Mov, wty, {scratch, rm_c}));
+        if (op == 0 && bit10 == 1) {
+            bb->Append(cache.builder->CreateInstruction(Opcode::Add, wty, {scratch, scratch, LitConst(cache, 1)}));
+        } else if (op == 1 && bit10 == 0) {
+            bb->Append(cache.builder->CreateInstruction(Opcode::Not, wty, {scratch, scratch}));
+        } else if (op == 1 && bit10 == 1) {
+            bb->Append(cache.builder->CreateInstruction(Opcode::Sub, wty, {scratch, LitConst(cache, 0), scratch}));
+        }
+        false_val = scratch;
+    }
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Select, wty,
+        {dst, LitConst(cache, cond), rn_c, false_val}));
+    return true;
+}
+
+bool DecodeDivG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    bool is_signed = ExtractBits(word, 10, 10) != 0;
+    Type wty = sf ? Type::U64() : Type::U32();
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Div, wty,
+        {IReg(cache, rd, false), IReg(cache, rn, false), IReg(cache, rm, false),
+         LitConst(cache, is_signed ? 1u : 0u)}));
+    return true;
+}
+
+bool DecodeMulAddG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 ra = ExtractBits(word, 14, 10);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    bool sub = ExtractBits(word, 15, 15) != 0;
+    Type wty = sf ? Type::U64() : Type::U32();
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Mul, wty,
+        {IReg(cache, rd, false), IReg(cache, rn, false), IReg(cache, rm, false),
+         IReg(cache, ra, false), LitConst(cache, sub ? 1u : 0u)}));
+    return true;
+}
+
+bool DecodeMulAddLongG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    // SMADDL/SMSUBL (op31=001) and UMADDL/UMSUBL (op31=101).
+    u32 sf = ExtractBits(word, 31, 31);
+    if (!sf) return false;
+    u32 op31 = ExtractBits(word, 23, 21);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 ra = ExtractBits(word, 14, 10);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    bool sub = ExtractBits(word, 15, 15) != 0;
+    u32 mode = (op31 == 5u) ? 1u : 2u;  // 1=unsigned 32x32, 2=signed 32x32
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Mul, Type::U64(),
+        {IReg(cache, rd, false), IReg(cache, rn, false), IReg(cache, rm, false),
+         IReg(cache, ra, false), LitConst(cache, sub ? 1u : 0u),
+         LitConst(cache, mode)}));
+    return true;
+}
+
+bool DecodeVarShiftG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    // LSLV/LSRV/ASRV (variable shift by register).
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    u32 kind = ExtractBits(word, 11, 10);
+    if (kind > 2u) return false;
+    Opcode op = kind == 0u ? Opcode::Shl : kind == 1u ? Opcode::Shr : Opcode::Sar;
+    Type wty = sf ? Type::U64() : Type::U32();
+    bb->Append(cache.builder->CreateInstruction(
+        op, wty, {IReg(cache, rd, false), IReg(cache, rn, false),
+                  IReg(cache, rm, false)}));
+    return true;
+}
+
+bool DecodeRbitG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    Type wty = sf ? Type::U64() : Type::U32();
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Rbit, wty, {IReg(cache, rd, false), IReg(cache, rn, false)}));
+    return true;
+}
+
+bool DecodeClzG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    Type wty = sf ? Type::U64() : Type::U32();
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Clz, wty, {IReg(cache, rd, false), IReg(cache, rn, false)}));
+    return true;
+}
+
+bool DecodeCcmpG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    // CCMP/CCMN (register): conditional compare sets NZCV from Rn op Rm
+    // when cond holds, else from the 4-bit immediate nzcv.
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 op = ExtractBits(word, 30, 30);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 cond = ExtractBits(word, 15, 12);
+    u32 nzcv = ExtractBits(word, 3, 0);
+    u32 rn = ExtractBits(word, 9, 5);
+    Type wty = sf ? Type::U64() : Type::U32();
+    u32 kind = op ? 0u : 1u;  // bit30=1 CCMP subtract, 0 CCMN add
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Ccmp, wty,
+        {IReg(cache, rn, false), IReg(cache, rm, false),
+         LitConst(cache, nzcv), LitConst(cache, cond), LitConst(cache, kind)}));
+    return true;
+}
+
+bool DecodeLoadStoreUnsignedG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 size = ExtractBits(word, 31, 30);
+    u32 V = ExtractBits(word, 26, 26);
+    u32 opc = ExtractBits(word, 23, 22);
+    u32 imm12 = ExtractBits(word, 21, 10);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rt = ExtractBits(word, 4, 0);
+    if (!V && size == 3u && opc >= 2u) {
+        bb->Append(cache.builder->CreateInstruction(Opcode::Nop, Type::Void(), {}));
+        return true;
+    }
+    Constant* base = IReg(cache, rn, true);
+    if (V) {
+        u32 access = 0;
+        bool isf64 = false;
+        if (size == 2) { access = 4; isf64 = false; }
+        else if (size == 3) { access = 8; isf64 = true; }
+        else return false;
+        Constant* off = LitConst(cache, static_cast<u64>(imm12) * access);
+        if (opc == 0) {
+            Value* v = isf64 ? static_cast<Value*>(cache.DReg(rt)) : static_cast<Value*>(cache.FReg(rt));
+            EmitStoreExt(cache, bb, base, v, off, nullptr, nullptr, isf64 ? Type::F64() : Type::F32());
+        } else if (opc == 1) {
+            Value* d = isf64 ? static_cast<Value*>(cache.DReg(rt)) : static_cast<Value*>(cache.FReg(rt));
+            EmitLoadExt(cache, bb, d, base, off, nullptr, nullptr, access, 0, true, isf64, false);
+        } else return false;
+        return true;
+    }
+    u32 access = 1u << size;
+    Constant* off = LitConst(cache, static_cast<u64>(imm12) * access);
+    if (opc == 0) {
+        Type sty = size == 3 ? Type::U64() : size == 2 ? Type::U32() : size == 1 ? Type::U16() : Type::U8();
+        EmitStoreExt(cache, bb, base, IReg(cache, rt, false), off, nullptr, nullptr, sty);
+        return true;
+    }
+    bool sign = opc >= 2;
+    bool d32 = (opc == 3) || (opc == 1 && size < 3);
+    u32 signbit = sign ? 1u : 0u;
+    EmitLoadExt(cache, bb, IReg(cache, rt, false), base, off, nullptr, nullptr,
+                access, signbit, false, false, d32);
+    return true;
+}
+
+bool DecodeLoadStoreUnscaledG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 size = ExtractBits(word, 31, 30);
+    u32 V = ExtractBits(word, 26, 26);
+    u32 opc = ExtractBits(word, 23, 22);
+    u32 imm9 = ExtractBits(word, 20, 12);
+    u32 mode = ExtractBits(word, 11, 10);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rt = ExtractBits(word, 4, 0);
+    if (!V && size == 3u && opc >= 2u) {
+        bb->Append(cache.builder->CreateInstruction(Opcode::Nop, Type::Void(), {}));
+        return true;
+    }
+    s64 offset = static_cast<s64>(SignExtend(imm9, 9));
+    Constant* base = IReg(cache, rn, true);
+    bool post = mode == 1;
+    bool pre = mode == 3;
+    Constant* addr_off = post ? LitConst(cache, 0) : SConst(cache, offset);
+    if (V) {
+        u32 access = 0;
+        bool isf64 = false;
+        if (size == 2) { access = 4; isf64 = false; }
+        else if (size == 3) { access = 8; isf64 = true; }
+        else return false;
+        if (opc == 0) {
+            Value* v = isf64 ? static_cast<Value*>(cache.DReg(rt)) : static_cast<Value*>(cache.FReg(rt));
+            EmitStoreExt(cache, bb, base, v, addr_off, nullptr, nullptr, isf64 ? Type::F64() : Type::F32());
+        } else if (opc == 1) {
+            Value* d = isf64 ? static_cast<Value*>(cache.DReg(rt)) : static_cast<Value*>(cache.FReg(rt));
+            EmitLoadExt(cache, bb, d, base, addr_off, nullptr, nullptr, access, 0, true, isf64, false);
+        } else return false;
+    } else {
+        u32 access = 1u << size;
+        if (opc == 0) {
+            Type sty = size == 3 ? Type::U64() : size == 2 ? Type::U32() : size == 1 ? Type::U16() : Type::U8();
+            EmitStoreExt(cache, bb, base, IReg(cache, rt, false), addr_off, nullptr, nullptr, sty);
+        } else {
+            bool sign = opc >= 2;
+            bool d32 = (opc == 3) || (opc == 1 && size < 3);
+            EmitLoadExt(cache, bb, IReg(cache, rt, false), base, addr_off, nullptr, nullptr,
+                        access, sign ? 1u : 0u, false, false, d32);
+        }
+    }
+    if (pre || post) EmitWriteback(cache, bb, base, offset);
+    return true;
+}
+
+bool DecodeLoadStoreRegOffsetG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 size = ExtractBits(word, 31, 30);
+    u32 V = ExtractBits(word, 26, 26);
+    u32 opc = ExtractBits(word, 23, 22);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 option = ExtractBits(word, 15, 13);
+    u32 S = ExtractBits(word, 12, 12);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rt = ExtractBits(word, 4, 0);
+    if (!V && size == 3u && opc >= 2u) {
+        bb->Append(cache.builder->CreateInstruction(Opcode::Nop, Type::Void(), {}));
+        return true;
+    }
+    Constant* base = IReg(cache, rn, true);
+    Constant* idx = IReg(cache, rm, false);
+    u32 ext = 0;
+    if (option == 2) ext = 1;
+    else if (option == 6) ext = 2;
+    u32 shift = S ? size : 0;
+    Constant* shift_c = LitConst(cache, shift);
+    Constant* ext_c = LitConst(cache, ext);
+    if (V) {
+        u32 access = 0;
+        bool isf64 = false;
+        if (size == 2) { access = 4; isf64 = false; }
+        else if (size == 3) { access = 8; isf64 = true; }
+        else return false;
+        if (opc == 0) {
+            Value* v = isf64 ? static_cast<Value*>(cache.DReg(rt)) : static_cast<Value*>(cache.FReg(rt));
+            EmitStoreExt(cache, bb, base, v, idx, shift_c, ext_c, isf64 ? Type::F64() : Type::F32());
+        } else if (opc == 1) {
+            Value* d = isf64 ? static_cast<Value*>(cache.DReg(rt)) : static_cast<Value*>(cache.FReg(rt));
+            EmitLoadExt(cache, bb, d, base, idx, shift_c, ext_c, access, 0, true, isf64, false);
+        } else return false;
+        return true;
+    }
+    u32 access = 1u << size;
+    if (opc == 0) {
+        Type sty = size == 3 ? Type::U64() : size == 2 ? Type::U32() : size == 1 ? Type::U16() : Type::U8();
+        EmitStoreExt(cache, bb, base, IReg(cache, rt, false), idx, shift_c, ext_c, sty);
+    } else {
+        bool sign = opc >= 2;
+        bool d32 = (opc == 3) || (opc == 1 && size < 3);
+        EmitLoadExt(cache, bb, IReg(cache, rt, false), base, idx, shift_c, ext_c,
+                    access, sign ? 1u : 0u, false, false, d32);
+    }
+    return true;
+}
+
+bool DecodeLoadStorePairG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 opc = ExtractBits(word, 31, 30);
+    u32 V = ExtractBits(word, 26, 26);
+    u32 mode = ExtractBits(word, 24, 23);
+    u32 L = ExtractBits(word, 22, 22);
+    u32 imm7 = ExtractBits(word, 21, 15);
+    u32 rt2 = ExtractBits(word, 14, 10);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rt = ExtractBits(word, 4, 0);
+    u32 scale;
+    if (V) {
+        if (opc == 0) scale = 4;
+        else if (opc == 1) scale = 8;
+        else if (opc == 2) scale = 16;
+        else return false;
+    } else {
+        if (opc == 0 || opc == 1) scale = 4;
+        else if (opc == 2) scale = 8;
+        else return false;
+    }
+    s64 offset = static_cast<s64>(SignExtend(imm7, 7)) * static_cast<s64>(scale);
+    bool post = mode == 1;
+    bool pre = mode == 3;
+    Constant* writeback_base = IReg(cache, rn, true);
+    Constant* base = writeback_base;
+    if (L && !V && rn < 31 && (rt == rn || rt2 == rn)) {
+        // LDP with Rt/Rt2 == Rn: snapshot the base before the first load
+        // overwrites Rn, otherwise the second load reads the new register.
+        Constant* snap = cache.Scratch();
+        bb->Append(cache.builder->CreateInstruction(
+            Opcode::Mov, Type::U64(), {snap, writeback_base}));
+        base = snap;
+    }
+    s64 off1 = post ? 0 : offset;
+    s64 off2 = off1 + scale;
+    Value* o1 = SConst(cache, off1);
+    Value* o2 = SConst(cache, off2);
+    if (L) {
+        if (V) {
+            if (opc == 2) {
+                Value* d1 = cache.VReg(rt, LaneKind::F32x4);
+                Value* d2 = cache.VReg(rt2, LaneKind::F32x4);
+                Type vty = Type::V128(LaneKind::F32x4);
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Load, vty,
+                    {d1, base, o1, LitConst(cache, 0), LitConst(cache, 0),
+                     LitConst(cache, 16), LitConst(cache, 0), LitConst(cache, 0)}));
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Load, vty,
+                    {d2, base, o2, LitConst(cache, 0), LitConst(cache, 0),
+                     LitConst(cache, 16), LitConst(cache, 0), LitConst(cache, 0)}));
+            } else {
+                bool isf64 = opc == 1;
+                Value* d1 = isf64 ? static_cast<Value*>(cache.DReg(rt)) : static_cast<Value*>(cache.FReg(rt));
+                Value* d2 = isf64 ? static_cast<Value*>(cache.DReg(rt2)) : static_cast<Value*>(cache.FReg(rt2));
+                EmitLoadExt(cache, bb, d1, base, o1, nullptr, nullptr, scale, 0, true, isf64, false);
+                EmitLoadExt(cache, bb, d2, base, o2, nullptr, nullptr, scale, 0, true, isf64, false);
+            }
+        } else {
+            bool sign = opc == 1;
+            bool d32 = opc == 0;
+            u32 signbit = sign ? 1u : 0u;
+            EmitLoadExt(cache, bb, IReg(cache, rt, false), base, o1, nullptr, nullptr, scale, signbit, false, false, d32);
+            EmitLoadExt(cache, bb, IReg(cache, rt2, false), base, o2, nullptr, nullptr, scale, signbit, false, false, d32);
+        }
+    } else {
+        if (V) {
+            if (opc == 2) {
+                Value* v1 = cache.VReg(rt, LaneKind::F32x4);
+                Value* v2 = cache.VReg(rt2, LaneKind::F32x4);
+                Type vty = Type::V128(LaneKind::F32x4);
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Store, vty,
+                    {base, v1, o1, LitConst(cache, 0), LitConst(cache, 0)}));
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Store, vty,
+                    {base, v2, o2, LitConst(cache, 0), LitConst(cache, 0)}));
+            } else {
+                bool isf64 = opc == 1;
+                Value* v1 = isf64 ? static_cast<Value*>(cache.DReg(rt)) : static_cast<Value*>(cache.FReg(rt));
+                Value* v2 = isf64 ? static_cast<Value*>(cache.DReg(rt2)) : static_cast<Value*>(cache.FReg(rt2));
+                Type ty = isf64 ? Type::F64() : Type::F32();
+                EmitStoreExt(cache, bb, base, v1, o1, nullptr, nullptr, ty);
+                EmitStoreExt(cache, bb, base, v2, o2, nullptr, nullptr, ty);
+            }
+        } else {
+            Type sty = scale == 8 ? Type::U64() : Type::U32();
+            EmitStoreExt(cache, bb, base, IReg(cache, rt, false), o1, nullptr, nullptr, sty);
+            EmitStoreExt(cache, bb, base, IReg(cache, rt2, false), o2, nullptr, nullptr, sty);
+        }
+    }
+    if (pre || post) EmitWriteback(cache, bb, writeback_base, offset);
+    return true;
+}
+
+bool DecodeLdrLiteralG(u32 word, u64 guest_addr, ConstantCache& cache, BasicBlock* bb) {
+    u32 opc = ExtractBits(word, 31, 24);
+    u32 imm19 = ExtractBits(word, 23, 5);
+    u32 rt = ExtractBits(word, 4, 0);
+    s64 off = static_cast<s64>(SignExtend(imm19, 19)) * 4;
+    u64 target = static_cast<u64>(static_cast<s64>(guest_addr) + off);
+    Constant* base = LitConst(cache, target);
+    if (opc == 0x18) {
+        EmitLoadExt(cache, bb, IReg(cache, rt, false), base, nullptr, nullptr, nullptr, 4, 0, false, false, true);
+    } else if (opc == 0x58) {
+        EmitLoadExt(cache, bb, IReg(cache, rt, false), base, nullptr, nullptr, nullptr, 8, 0, false, false, false);
+    } else if (opc == 0x98) {
+        EmitLoadExt(cache, bb, IReg(cache, rt, false), base, nullptr, nullptr, nullptr, 4, 1, false, false, false);
+    } else if (opc == 0x1C) {
+        EmitLoadExt(cache, bb, cache.FReg(rt), base, nullptr, nullptr, nullptr, 4, 0, true, false, false);
+    } else if (opc == 0x5C) {
+        EmitLoadExt(cache, bb, cache.DReg(rt), base, nullptr, nullptr, nullptr, 8, 0, true, true, false);
+    } else return false;
+    return true;
+}
+
+bool DecodeAdrG(u32 word, u64 guest_addr, ConstantCache& cache, BasicBlock* bb) {
+    u32 immlo = ExtractBits(word, 30, 29);
+    u32 immhi = ExtractBits(word, 23, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    u64 imm = SignExtend((static_cast<u64>(immhi) << 2) | immlo, 21);
+    u64 target = static_cast<u64>(static_cast<s64>(guest_addr) + static_cast<s64>(imm));
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Mov, Type::U64(), {IReg(cache, rd, false), LitConst(cache, target)}));
+    return true;
+}
+
+bool DecodeAdrpG(u32 word, u64 guest_addr, ConstantCache& cache, BasicBlock* bb) {
+    u32 immlo = ExtractBits(word, 30, 29);
+    u32 immhi = ExtractBits(word, 23, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    u64 imm = SignExtend((static_cast<u64>(immhi) << 2) | immlo, 21);
+    u64 page = (guest_addr & ~0xFFFULL) + (imm << 12);
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Mov, Type::U64(), {IReg(cache, rd, false), LitConst(cache, page)}));
+    return true;
+}
+
+bool DecodeBlG(u32 word, u64 guest_addr, ConstantCache& cache, BasicBlock* bb) {
+    u32 imm26 = ExtractBits(word, 25, 0);
+    s64 offset = static_cast<s64>(SignExtend(static_cast<u64>(imm26) << 2, 28));
+    u64 target = static_cast<u64>(static_cast<s64>(guest_addr) + offset);
+    u32 ret_reg = 30;
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Mov, Type::U64(),
+        {cache.Reg(ret_reg), LitConst(cache, guest_addr + 4)}));
+    bb->Append(cache.builder->CreateCall(target));
+    return true;
+}
+
+bool DecodeBrG(u32 word, u64 guest_addr, ConstantCache& cache, BasicBlock* bb) {
+    u32 rn = ExtractBits(word, 9, 5);
+    bool link = ExtractBits(word, 21, 21) != 0;
+    if (link) {
+        bb->Append(cache.builder->CreateInstruction(
+            Opcode::Mov, Type::U64(),
+            {cache.Reg(30), LitConst(cache, guest_addr + 4)}));
+    }
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::IndirectBranch, Type::Void(),
+        {IReg(cache, rn, false), LitConst(cache, link ? 1u : 0u)}));
+    return true;
+}
+
+bool DecodeCbzG(u32 word, u64 guest_addr, ConstantCache& cache, BasicBlock* bb) {
+    u32 sf = ExtractBits(word, 31, 31);
+    bool nz = ExtractBits(word, 24, 24) != 0;
+    u32 rt = ExtractBits(word, 4, 0);
+    u32 imm19 = ExtractBits(word, 23, 5);
+    s64 offset = static_cast<s64>(SignExtend(imm19, 19)) * 4;
+    u64 target = static_cast<u64>(static_cast<s64>(guest_addr) + offset);
+    Value* rt_c = sf ? static_cast<Value*>(IReg(cache, rt, false))
+                     : static_cast<Value*>(cache.builder->CreateConstant(rt, Type::U32()));
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::CondBranch, Type::Void(),
+        {cache.Imm(nz ? 1u : 0u), cache.builder->CreateConstant(target, Type::U64()), rt_c}));
+    return true;
+}
+
+bool DecodeAddSubExtendedG(u32 word, u64, ConstantCache& cache,
+                           BasicBlock* bb) {
+    const u32 sf = ExtractBits(word, 31, 31);
+    const u32 op = ExtractBits(word, 30, 30);
+    const u32 S = ExtractBits(word, 29, 29);
+    const u32 rm = ExtractBits(word, 20, 16);
+    const u32 option = ExtractBits(word, 15, 13);
+    const u32 imm3 = ExtractBits(word, 12, 10);
+    const u32 rn = ExtractBits(word, 9, 5);
+    const u32 rd = ExtractBits(word, 4, 0);
+    if (imm3 > 4u) return false;
+    const Type wty = sf ? Type::U64() : Type::U32();
+    Constant* lhs = IReg(cache, rn, true);
+    Constant* rhs = IReg(cache, rm, false);
+    Constant* dst = IReg(cache, rd, !S);
+    const u32 ext_kind = 4u + option;  // 4..7 unsigned, 8..11 signed
+    if (S) {
+        const u32 kind = op ? 0u : 1u;
+        bb->Append(cache.builder->CreateInstruction(
+            Opcode::Compare, wty,
+            {lhs, rhs, LitConst(cache, kind), LitConst(cache, ext_kind),
+             LitConst(cache, imm3), LitConst(cache, 0u)}));
+        if (rd == 31u) return true;
+    }
+    Opcode o = op ? Opcode::Sub : Opcode::Add;
+    bb->Append(cache.builder->CreateInstruction(
+        o, wty,
+        {dst, lhs, rhs, LitConst(cache, ext_kind), LitConst(cache, imm3),
+         LitConst(cache, 0u)}));
+    return true;
+}
+
+bool DecodeMulHighG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    const u32 rm = ExtractBits(word, 20, 16);
+    const u32 rn = ExtractBits(word, 9, 5);
+    const u32 rd = ExtractBits(word, 4, 0);
+    const bool is_signed = ExtractBits(word, 23, 23) == 0;
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::MulHigh, Type::U64(),
+        {IReg(cache, rd, false), IReg(cache, rn, false), IReg(cache, rm, false),
+         LitConst(cache, is_signed ? 1u : 0u)}));
+    return true;
+}
+
+bool DecodeLoadExclusiveG(u32 word, u64, ConstantCache& cache,
+                          BasicBlock* bb) {
+    const u32 size = ExtractBits(word, 31, 30);
+    const u32 rn = ExtractBits(word, 9, 5);
+    const u32 rt = ExtractBits(word, 4, 0);
+    const u32 access = 1u << size;
+    const bool d32 = size < 3u;
+    EmitLoadExt(cache, bb, IReg(cache, rt, false), IReg(cache, rn, true),
+                nullptr, nullptr, nullptr, access, 0u, false, false, d32);
+    return true;
+}
+
+bool DecodeStoreExclusiveG(u32 word, u64, ConstantCache& cache,
+                           BasicBlock* bb) {
+    const u32 size = ExtractBits(word, 31, 30);
+    const u32 rs = ExtractBits(word, 20, 16);
+    const u32 rn = ExtractBits(word, 9, 5);
+    const u32 rt = ExtractBits(word, 4, 0);
+    Type sty = size == 3u ? Type::U64()
+             : size == 2u ? Type::U32()
+             : size == 1u ? Type::U16() : Type::U8();
+    EmitStoreExt(cache, bb, IReg(cache, rn, true), IReg(cache, rt, false),
+                 nullptr, nullptr, nullptr, sty);
+    if (rs != 31u) {
+        bb->Append(cache.builder->CreateInstruction(
+            Opcode::Mov, Type::U32(), {IReg(cache, rs, false), LitConst(cache, 0)}));
+    }
+    return true;
+}
+
+bool DecodeLoadAcquireG(u32 word, u64, ConstantCache& cache,
+                        BasicBlock* bb) {
+    const u32 size = ExtractBits(word, 31, 30);
+    const u32 rn = ExtractBits(word, 9, 5);
+    const u32 rt = ExtractBits(word, 4, 0);
+    const u32 access = 1u << size;
+    const bool d32 = size < 3u;
+    EmitLoadExt(cache, bb, IReg(cache, rt, false), IReg(cache, rn, true),
+                nullptr, nullptr, nullptr, access, 0u, false, false, d32);
+    return true;
+}
+
+bool DecodeStoreReleaseG(u32 word, u64, ConstantCache& cache,
+                         BasicBlock* bb) {
+    const u32 size = ExtractBits(word, 31, 30);
+    const u32 rn = ExtractBits(word, 9, 5);
+    const u32 rt = ExtractBits(word, 4, 0);
+    Type sty = size == 3u ? Type::U64()
+             : size == 2u ? Type::U32()
+             : size == 1u ? Type::U16() : Type::U8();
+    EmitStoreExt(cache, bb, IReg(cache, rn, true), IReg(cache, rt, false),
+                 nullptr, nullptr, nullptr, sty);
+    return true;
+}
+
+bool DecodeTbzG(u32 word, u64 guest_addr, ConstantCache& cache, BasicBlock* bb) {
+    const bool nz = ExtractBits(word, 24, 24) != 0;
+    const u32 bit = (ExtractBits(word, 31, 31) << 5) | ExtractBits(word, 23, 19);
+    const u32 imm14 = ExtractBits(word, 18, 5);
+    const u32 rt = ExtractBits(word, 4, 0);
+    const s64 offset = static_cast<s64>(SignExtend(imm14, 14)) * 4;
+    const u64 target = static_cast<u64>(static_cast<s64>(guest_addr) + offset);
+    Value* rt_c = IReg(cache, rt, false);
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::CondBranch, Type::Void(),
+        {LitConst(cache, nz ? 3u : 2u), LitConst(cache, target), rt_c,
+         LitConst(cache, bit)}));
+    return true;
+}
+
+// ---- System register access (MRS/MSR) ----
+
+bool DecodeMrsG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    const u32 rt = ExtractBits(word, 4, 0);
+    const u32 key = word & 0xFFFFFFE0u;
+    u32 id = 0;
+    switch (key) {
+        case 0xD53BD040u: id = 0; break; // tpidr_el0
+        case 0xD53BD060u: id = 1; break; // tpidrro_el0
+        case 0xD53BE020u: id = 2; break; // cntpct_el0
+        case 0xD53B0020u: id = 3; break; // ctr_el0
+        case 0xD53B4400u: id = 4; break; // fpcr
+        case 0xD53B4420u: id = 5; break; // fpsr
+        case 0xD53B4200u: id = 6; break; // nzcv
+        default: return false;
+    }
+    Constant* dst = IReg(cache, rt, false);
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::ReadSysReg, Type::U64(),
+        {dst, LitConst(cache, id)}));
+    return true;
+}
+
+bool DecodeMsrG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    const u32 rt = ExtractBits(word, 4, 0);
+    const u32 key = word & 0xFFFFFFE0u;
+    u32 id = 0;
+    switch (key) {
+        case 0xD51BD040u: id = 0; break; // tpidr_el0
+        case 0xD51BD060u: id = 1; break; // tpidrro_el0
+        case 0xD51B4400u: id = 4; break; // fpcr
+        case 0xD51B4420u: id = 5; break; // fpsr
+        case 0xD51B4200u: id = 6; break; // nzcv
+        default: return false;
+    }
+    Constant* src = IReg(cache, rt, false);
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::WriteSysReg, Type::Void(),
+        {LitConst(cache, id), src}));
+    return true;
+}
+
 // ---- Decode Table ----
 // {mask, value, opcode, handler}. Ordered from most-specific mask to least so
 // that fully-specified encodings (NOP, RET) are checked first. Within a mask
@@ -977,6 +1914,58 @@ struct DecodeEntry {
 // More-specific masks are placed before broader masks that could alias.
 const DecodeEntry kDecodeTable[] = {
     // mask, value, primary emitted opcode, handler
+    {0x7F000000u, 0x36000000u, Opcode::CondBranch, DecodeTbzG},
+    {0x7F000000u, 0x37000000u, Opcode::CondBranch, DecodeTbzG},
+    {0xFFF00000u, 0xD5300000u, Opcode::ReadSysReg, DecodeMrsG},
+    {0xFFF00000u, 0xD5100000u, Opcode::WriteSysReg, DecodeMsrG},
+    {0xFFFFF000u, 0xD5032000u, Opcode::Nop,        DecodeNop},
+    {0xFFFFF000u, 0xD5033000u, Opcode::Nop,        DecodeNop},
+    {0x3FFF7C00u, 0x085F7C00u, Opcode::Load,       DecodeLoadExclusiveG},
+    {0x3FE07C00u, 0x08007C00u, Opcode::Store,      DecodeStoreExclusiveG},
+    {0x3FFFFC00u, 0x08DFFC00u, Opcode::Load,       DecodeLoadAcquireG},
+    {0x3FFFFC00u, 0x089FFC00u, Opcode::Store,      DecodeStoreReleaseG},
+    {0xFFE0FC00u, 0x9BC07C00u, Opcode::MulHigh,    DecodeMulHighG},
+    {0xFFE0FC00u, 0x9B407C00u, Opcode::MulHigh,    DecodeMulHighG},
+    {0x1F200000u, 0x0B200000u, Opcode::Add,        DecodeAddSubExtendedG},
+    {0x7FE00000u, 0x1B000000u, Opcode::Mul,        DecodeMulAddG},
+    {0x7FE00000u, 0x1BA00000u, Opcode::Mul,        DecodeMulAddLongG},
+    {0x7FE00000u, 0x1B200000u, Opcode::Mul,        DecodeMulAddLongG},
+    {0x7FE0FC00u, 0x1AC02000u, Opcode::Shl,        DecodeVarShiftG},
+    {0x7FE0FC00u, 0x1AC02400u, Opcode::Shr,        DecodeVarShiftG},
+    {0x7FE0FC00u, 0x1AC02800u, Opcode::Sar,        DecodeVarShiftG},
+    {0x7FFFFC00u, 0x5AC00000u, Opcode::Rbit,       DecodeRbitG},
+    {0x7FFFFC00u, 0x5AC01000u, Opcode::Clz,        DecodeClzG},
+    {0x7FE00C10u, 0x7A400000u, Opcode::Compare,    DecodeCcmpG},
+    {0x7FE00C10u, 0x3A400000u, Opcode::Compare,    DecodeCcmpG},
+    {0x7FE0FC00u, 0x1AC00800u, Opcode::Div,        DecodeDivG},
+    {0x7FE0FC00u, 0x1AC00C00u, Opcode::Div,        DecodeDivG},
+    {0x3FE00800u, 0x1A800000u, Opcode::Select,     DecodeCondSelectG},
+    {0x1F800000u, 0x11000000u, Opcode::Add,        DecodeAddSubImmG},
+    {0x1F800000u, 0x12000000u, Opcode::And,        DecodeLogicalImmG},
+    {0x1F800000u, 0x12800000u, Opcode::Mov,        DecodeMoveWideG},
+    {0x1F800000u, 0x13000000u, Opcode::Shl,        DecodeBitfieldG},
+    {0x1F200000u, 0x0B000000u, Opcode::Add,        DecodeAddSubRegG},
+    {0x1F000000u, 0x0A000000u, Opcode::And,        DecodeLogicalRegG},
+    {0x3E000000u, 0x28000000u, Opcode::Load,       DecodeLoadStorePairG},
+    {0x3E000000u, 0x2C000000u, Opcode::Load,       DecodeLoadStorePairG},
+    {0x3F200C00u, 0x38200800u, Opcode::Load,       DecodeLoadStoreRegOffsetG},
+    {0x3F200C00u, 0x3C200800u, Opcode::Load,       DecodeLoadStoreRegOffsetG},
+    {0x3F200000u, 0x38000000u, Opcode::Load,       DecodeLoadStoreUnscaledG},
+    {0x3F200000u, 0x3C000000u, Opcode::Load,       DecodeLoadStoreUnscaledG},
+    {0x3F000000u, 0x39000000u, Opcode::Load,       DecodeLoadStoreUnsignedG},
+    {0x3F000000u, 0x3D000000u, Opcode::Load,       DecodeLoadStoreUnsignedG},
+    {0xFF000000u, 0x18000000u, Opcode::Load,       DecodeLdrLiteralG},
+    {0xFF000000u, 0x58000000u, Opcode::Load,       DecodeLdrLiteralG},
+    {0xFF000000u, 0x98000000u, Opcode::Load,       DecodeLdrLiteralG},
+    {0xFF000000u, 0x1C000000u, Opcode::Load,       DecodeLdrLiteralG},
+    {0xFF000000u, 0x5C000000u, Opcode::Load,       DecodeLdrLiteralG},
+    {0x7F000000u, 0x34000000u, Opcode::CondBranch, DecodeCbzG},
+    {0x7F000000u, 0x35000000u, Opcode::CondBranch, DecodeCbzG},
+    {0xFFFFFC1Fu, 0xD61F0000u, Opcode::IndirectBranch, DecodeBrG},
+    {0xFFFFFC1Fu, 0xD63F0000u, Opcode::IndirectBranch, DecodeBrG},
+    {0x9F000000u, 0x10000000u, Opcode::Mov,        DecodeAdrG},
+    {0x9F000000u, 0x90000000u, Opcode::Mov,        DecodeAdrpG},
+    {0xFC000000u, 0x94000000u, Opcode::Call,       DecodeBlG},
     {0xFFFFFFFFu, 0xD503201Fu, Opcode::Nop,        DecodeNop},
     {0xFFFFFC1Fu, 0xD65F0000u, Opcode::Return,     DecodeRet},
     // RC-FP-001: scalar FP. FMOV register (same mask width as RET).
@@ -1061,9 +2050,6 @@ const DecodeEntry kDecodeTable[] = {
     {0xFFC00000u, 0xE8400000u, Opcode::Load,       DecodeLdp},
     {0xFFC00000u, 0xE8000000u, Opcode::Store,      DecodeStp},
     {0xFF000010u, 0x54000000u, Opcode::CondBranch, DecodeBCond},
-    // MADD/MSUB (bits 30-21 + bit 15 fixed) — before the 0x7F800000 group.
-    {0x7FE08000u, 0x1B000000u, Opcode::Mul,        DecodeMadd},
-    {0x7FE08000u, 0x1B200000u, Opcode::Mul,        DecodeMsub},
     // LDR/STR register offset (mask 0x3FC00000) — distinct values from
     // the unsigned-offset variants, checked first.
     {0x3FC00000u, 0x38400000u, Opcode::Load,       DecodeLdrReg},
@@ -1161,8 +2147,8 @@ common::Result<std::unique_ptr<ir::Module>> Translate(
     // Resolve branch targets that land inside this translation unit to the
     // ordinal of the first IR instruction of the target guest word, so codegen
     // can emit "goto glabel<ordinal>". Targets outside the unit cannot be
-    // jumped to locally: an unconditional Branch (tail jump) becomes a Call
-    // and a conditional branch outside the slice is dropped.
+    // jumped to locally: an unconditional Branch becomes a TailCall and a
+    // conditional branch becomes a CondTailCall to the guest address.
     const u64 code_size = static_cast<u64>(code.size());
     auto target_word_index = [&](u64 addr, u64& index) -> bool {
         if (addr < options.base_address) return false;
@@ -1180,7 +2166,7 @@ common::Result<std::unique_ptr<ir::Module>> Translate(
             if (!tgt_c || tgt_c->type().id != TypeId::U64) continue;
             u64 target_word = 0;
             if (!target_word_index(tgt_c->value(), target_word)) {
-                instr->set_opcode(Opcode::Call);
+                instr->set_opcode(Opcode::TailCall);
                 continue;
             }
             size_t ir_ordinal = word_first_ir[static_cast<size_t>(target_word)];
@@ -1190,20 +2176,27 @@ common::Result<std::unique_ptr<ir::Module>> Translate(
         }
         if (instr->opcode() != Opcode::CondBranch) continue;
         auto& ops = instr->operands();
-        if (ops.size() != 2 && ops.size() != 3) continue;
+        if (ops.size() != 2 && ops.size() != 3 && ops.size() != 4) continue;
         auto* cond_c = dynamic_cast<Constant*>(ops[0]);
         auto* tgt_c = dynamic_cast<Constant*>(ops[1]);
         if (!cond_c || !tgt_c) continue;
         if (cond_c->type().id != TypeId::U32) continue;
         u64 target_word = 0;
         if (!target_word_index(tgt_c->value(), target_word)) {
-            instr->set_opcode(Opcode::Nop);
-            instr->set_operands({});
+            instr->set_opcode(Opcode::CondTailCall);
             continue;
         }
         size_t ir_ordinal = word_first_ir[static_cast<size_t>(target_word)];
         ops[1] = builder->CreateConstant(static_cast<u64>(ir_ordinal),
                                          Type::U64());
+    }
+
+    // A slice that ends without an unconditional terminator falls through to
+    // the next split slice (all split points are registered functions).
+    if (options.fallthrough_address != 0) {
+        bb->Append(builder->CreateInstruction(
+            Opcode::TailCall, Type::Void(),
+            {builder->CreateConstant(options.fallthrough_address, Type::U64())}));
     }
 
     Module* raw = module.get();

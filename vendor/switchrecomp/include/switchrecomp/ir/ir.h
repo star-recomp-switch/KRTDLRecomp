@@ -89,6 +89,16 @@ enum class Opcode : u16 {
     // SIMD stage 2: FDUP (scalar broadcast to all lanes), INS (insert one
     // lane), UMOV (extract one lane).
     Broadcast, InsertLane, ExtractLane,
+    // System register access (MRS/MSR). Operands:
+    // ReadSysReg: {dst, sysreg_id}
+    // WriteSysReg: {sysreg_id, src}
+    ReadSysReg, WriteSysReg,
+    MulHigh,
+    Ccmp,
+    Rbit,
+    Clz,
+    TailCall,
+    CondTailCall,
 };
 
 // Base class for all SSA values.

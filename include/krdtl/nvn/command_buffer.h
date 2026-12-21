@@ -325,6 +325,7 @@ struct CmdQueryPoolCreate {
     uint32_t pipeline_statistics;  // For pipeline statistics queries
 };
 #pragma pack(pop)
+#pragma pack(pop)
 
 // Command Buffer Translator is defined in command_translator.h
 // Forward declaration
