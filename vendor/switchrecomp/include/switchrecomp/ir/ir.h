@@ -18,6 +18,8 @@ enum class TypeId : u8 {
     U8, U16, U32, U64,
     S8, S16, S32, S64,
     F32, F64,
+    // 16-bit scalar FP/vector register view (LDR/STR H).
+    H16,
     Ptr,
     // SIMD stage 2: 128-bit vector register (lane layout given by LaneKind).
     V128,
@@ -43,6 +45,7 @@ struct Type {
     static Type S64() { return {TypeId::S64}; }
     static Type F32() { return {TypeId::F32}; }
     static Type F64() { return {TypeId::F64}; }
+    static Type H16() { return {TypeId::H16}; }
     static Type Ptr() { return {TypeId::Ptr}; }
     static Type V128(LaneKind k) { return {TypeId::V128, k}; }
 
@@ -79,6 +82,8 @@ enum class Opcode : u16 {
     Mov,
     // RC-FP-002: FP compare (writes NZCV) and type conversion (FCVTZS/SCVTF).
     Compare, Convert,
+    // SIMD scalar integer-to-FP conversion (UCVTF Sd, Sn).
+    UcvtfScalar,
     // RC-FP-004: FP negate (FNEG), absolute value (FABS), conditional
     // select (FCSEL).
     Neg, Abs, Select,
@@ -89,6 +94,9 @@ enum class Opcode : u16 {
     // SIMD stage 2: FDUP (scalar broadcast to all lanes), INS (insert one
     // lane), UMOV (extract one lane).
     Broadcast, InsertLane, ExtractLane,
+    // Vector integer: DUP (general, GPR broadcast) and USHL (per-lane
+    // variable unsigned shift). Operands carry element size and Q flag.
+    DupGpr, Ushl,
     // System register access (MRS/MSR). Operands:
     // ReadSysReg: {dst, sysreg_id}
     // WriteSysReg: {sysreg_id, src}
@@ -97,6 +105,9 @@ enum class Opcode : u16 {
     Ccmp,
     Rbit,
     Clz,
+    Rev,
+    Rev16,
+    Rev32,
     TailCall,
     CondTailCall,
 };

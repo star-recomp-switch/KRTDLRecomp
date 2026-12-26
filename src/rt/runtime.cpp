@@ -2,16 +2,21 @@
 #include "svc_thread.cpp"  // Include the thread SVC implementation
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+#include <lz4frame.h>
 
 extern "C" {
 uint64_t sr_rt_load(void* ctx, uint64_t addr, uint32_t size, int sign_extend);
@@ -56,6 +61,76 @@ uint64_t NowTicks() {
 constexpr uint64_t kGuestHeapBase = 0x6000000000ULL;
 uint64_t g_guest_heap_size = 0;
 
+alignas(0x1000) unsigned char g_fake_winbuf[0x1000];
+uint64_t FakeWsiBuffer() {
+    static uint64_t base = 0;
+    if (base == 0) {
+        std::memset(g_fake_winbuf, 0, sizeof(g_fake_winbuf));
+        if (::sr_guest_memory_map(0x6E000000ULL, g_fake_winbuf, 0x1000, 1)) {
+            base = 0x6E000000ULL;
+            auto put32 = [&](uint64_t off, uint32_t v) {
+                std::memcpy(g_fake_winbuf + off, &v, sizeof(v));
+            };
+            auto put64 = [&](uint64_t off, uint64_t v) {
+                std::memcpy(g_fake_winbuf + off, &v, sizeof(v));
+            };
+            const uint64_t handle = base + 0x200ULL;
+            const uint64_t inner = base + 0x400ULL;
+            const uint64_t fence_obj = base + 0x500ULL;
+            // Fake ANativeWindowBuffer (GraphicBuffer's native base at +0x10).
+            put32(0x00, 0x5F626672u);  // common.magic
+            put32(0x04, 0x000000A8u);  // common.version
+            put64(0x28, base + 0x100ULL);  // common.incRef
+            put64(0x30, base + 0x108ULL);  // common.decRef
+            put32(0x38, 1280u);  // width
+            put32(0x3C, 720u);   // height
+            put32(0x40, 1280u);  // stride
+            put32(0x44, 1u);     // format (RGBA_8888)
+            put32(0x48, 0u);     // usage
+            put64(0x60, handle); // buffer_handle_t
+            // Fake gralloc handle (magic checked by nvgr_is_valid).
+            put32(0x200 + 0x18, 0xDAFFCAFFu);
+            put32(0x200 + 0x20, 0u);
+            put32(0x200 + 0x24, 0u);
+            put32(0x200 + 0x28, 1u);
+            put32(0x200 + 0x2C, 0u);
+            put32(0x200 + 0x30, 1280u);
+            put32(0x200 + 0x38, 1u);
+            put64(0x200 + 0x148, inner);
+            // Minimal gralloc-private state; nvgr_get_surfaces returns
+            // inner+0x60 (base+0x460) as the surface descriptor.
+            put64(0x400 + 0x40, fence_obj);
+            put64(0x400 + 0x60, base + 0x600ULL);
+            put32(0x400 + 0x68, 0u);
+            put32(0x400 + 0x70, 0u);
+            put32(0x500 + 0x00, 0xB00BD00Du);
+            // Descriptor IDs must match the registered output slot.
+            put32(0x460 + 0x18, 8u);  // surface/window id
+            put32(0x460 + 0x1C, 0u);  // layer id
+        }
+    }
+    return base;
+}
+void HleIncRef(kr::SrCpuState* cpu) {
+    cpu->x[0] = 0;
+}
+void HleNvgrGetFence(kr::SrCpuState* cpu) {
+    if (cpu->x[1] >= 0x100000ULL) {
+        ::sr_rt_store(cpu, cpu->x[1], 0xFFFFFFFFULL, 4);
+    }
+    cpu->x[0] = 0;
+}
+void HleWsiDequeue(kr::SrCpuState* cpu) {
+    const uint64_t buf = FakeWsiBuffer();
+    if (buf != 0) {
+        if (cpu->x[1] >= 0x100000ULL) ::sr_rt_store(cpu, cpu->x[1], buf, 8);
+        if (cpu->x[2] >= 0x100000ULL) ::sr_rt_store(cpu, cpu->x[2], 0xFFFFFFFFULL, 4);
+        cpu->x[0] = 0;
+    } else {
+        cpu->x[0] = 0xFFFFFFFFULL;
+    }
+}
+
 } // namespace
 
 namespace kr {
@@ -90,13 +165,26 @@ void sr_str64(SrCpuState* cpu, SrMemory* mem, u64 addr, u64 value) {
     }
 }
 
+
 GuestFunction sr_rt_lookup_target(SrCpuState* cpu, u64 target) {
     GuestFunction fn = FindGuestFunction(target);
     if (fn) {
+        if (cpu && target == 0x7101e871c0ULL) {
+            cpu->pc = target;
+            return &HleWsiDequeue;
+        }
+        if (cpu && target == 0x7101e4b670ULL) {
+            cpu->pc = target;
+            return &HleNvgrGetFence;
+        }
         if (cpu) cpu->pc = target;
         return fn;
     }
 
+    if ((target == 0x6E000100ULL || target == 0x6E000108ULL) && cpu) {
+        cpu->pc = target;
+        return &HleIncRef;
+    }
     static int unresolved_logs = 0;
     if (unresolved_logs++ < 64) {
         std::fprintf(stderr,
@@ -139,6 +227,23 @@ enum ObjKind : u32 {
     K_STORAGE,
     K_HID_SERVER,
     K_APPLET_RESOURCE,
+    K_AUDIO_MANAGER,
+    K_AUDIO_RENDERER,
+    K_AUDIO_DEVICE,
+    K_VI_MGR_ROOT,
+    K_VI_SYS_ROOT,
+    K_VI_APP_ROOT,
+    K_VI_APP_DISPLAY,
+    K_VI_SYS_DISPLAY,
+    K_VI_MGR_DISPLAY,
+    K_VI_HOSBINDER,
+    K_NVDRV,
+    K_APM_MANAGER,
+    K_APM_SESSION,
+    K_BSD,
+    K_NFP_USER,
+    K_NFP_USER_OBJ,
+    K_PL,
 };
 static std::unordered_map<u32, ObjKind> g_domain_objects;
 static std::unordered_map<u32, ObjKind> g_handle_kind;
@@ -148,6 +253,34 @@ static u32 g_next_obj_id = 0x4000;
 static u32 g_next_move_handle = 0x6000;
 static u32 g_next_event_handle = 0x5000;
 static u32 g_next_shmem_handle = 0x7000;
+struct HleEventState {
+    std::atomic<bool> signaled{false};
+};
+static std::mutex g_event_mutex;
+static std::unordered_map<u32, std::shared_ptr<HleEventState>> g_events;
+static u32 hle_new_event(bool signaled = false) {
+    const u32 handle = g_next_event_handle++;
+    auto state = std::make_shared<HleEventState>();
+    state->signaled.store(signaled);
+    std::lock_guard<std::mutex> lk(g_event_mutex);
+    g_events[handle] = state;
+    return handle;
+}
+static std::shared_ptr<HleEventState> hle_find_event(u32 handle) {
+    std::lock_guard<std::mutex> lk(g_event_mutex);
+    auto it = g_events.find(handle);
+    return it == g_events.end() ? nullptr : it->second;
+}
+static void hle_set_event(u32 handle, bool signaled) {
+    auto st = hle_find_event(handle);
+    if (st) st->signaled.store(signaled);
+}
+static bool hle_reset_event(u32 handle) {
+    auto st = hle_find_event(handle);
+    if (!st) return false;
+    st->signaled.store(false);
+    return true;
+}
 static u32 hle_new_object(ObjKind kind) {
     const u32 id = g_next_obj_id++;
     g_domain_objects[id] = kind;
@@ -164,6 +297,15 @@ static ObjKind hle_service_kind(const char* name) {
     if (std::strcmp(name, "time:u") == 0) return K_TIME_SERVICE;
     if (std::strncmp(name, "pctl", 4) == 0) return K_PCTL_FACTORY;
     if (std::strcmp(name, "hid") == 0) return K_HID_SERVER;
+    if (std::strcmp(name, "audren:u") == 0) return K_AUDIO_MANAGER;
+    if (std::strcmp(name, "vi:m") == 0) return K_VI_MGR_ROOT;
+    if (std::strcmp(name, "vi:s") == 0) return K_VI_SYS_ROOT;
+    if (std::strcmp(name, "vi:u") == 0) return K_VI_APP_ROOT;
+    if (std::strcmp(name, "nvdrv") == 0) return K_NVDRV;
+    if (std::strcmp(name, "apm") == 0) return K_APM_MANAGER;
+    if (std::strcmp(name, "bsd:u") == 0 || std::strcmp(name, "bsd:s") == 0) return K_BSD;
+    if (std::strcmp(name, "nfp:user") == 0) return K_NFP_USER;
+    if (std::strcmp(name, "pl:u") == 0) return K_PL;
     return K_UNKNOWN;
 }
 
@@ -366,7 +508,7 @@ struct VirtualRomfs {
 
         const u32 dir_buckets = BucketCount(static_cast<u32>(dirs.size() - 1));
         dir_hash.assign(static_cast<size_t>(dir_buckets) * 4, 0xFF);
-        for (u32 i = 1; i < static_cast<u32>(dirs.size()); ++i) {
+        for (u32 i = 0; i < static_cast<u32>(dirs.size()); ++i) {
             DirInfo& d = dirs[i];
             const u32 bucket = RomfsHash(dirs[d.parent].meta, d.name) % dir_buckets;
             u32 head = 0;
@@ -470,14 +612,600 @@ struct VirtualRomfs {
     }
 };
 
+// nn::pl shared system font (pl:u service).
+// The System-* font collections load a console shared font instead of a
+// RomFS file. Serve a BFTTF font from the game's own RomFS here.
+static std::vector<u8> g_pl_font_blob;
+static bool g_pl_font_loaded = false;
+static u32 g_pl_font_handle = 0;
+
+static void EnsurePlSharedFont() {
+    if (g_pl_font_loaded) return;
+    g_pl_font_loaded = true;
+    const char* root_c = sr_rt_romfs_path();
+    std::string root = root_c ? root_c : "";
+    if (root.empty()) return;
+    const std::string path = root + "/font/ScalableFontBin/AsiaKRKT-R.bfttf.cmp";
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        std::fprintf(stderr, "KRTDLRecomp: pl: shared font file missing: %s\n", path.c_str());
+        return;
+    }
+    std::fseek(f, 0, SEEK_END);
+    const long fsz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (fsz < 8) {
+        std::fclose(f);
+        return;
+    }
+    std::vector<u8> raw(static_cast<size_t>(fsz));
+    const size_t got = std::fread(raw.data(), 1, raw.size(), f);
+    std::fclose(f);
+    if (got != raw.size()) return;
+    const u32 out_size = static_cast<u32>(raw[0]) | (static_cast<u32>(raw[1]) << 8) |
+                         (static_cast<u32>(raw[2]) << 16) | (static_cast<u32>(raw[3]) << 24);
+    if (out_size < 16 || out_size > 64u * 1024u * 1024u) return;
+    std::vector<u8> out(out_size, 0);
+    LZ4F_dctx* dctx = nullptr;
+    if (LZ4F_isError(LZ4F_createDecompressionContext(&dctx, LZ4F_VERSION))) return;
+    size_t src_pos = 4;
+    size_t dst_pos = 0;
+    size_t ret = 1;
+    while (src_pos < raw.size() && dst_pos < out.size() && ret != 0) {
+        size_t src_avail = raw.size() - src_pos;
+        size_t dst_avail = out.size() - dst_pos;
+        ret = LZ4F_decompress(dctx, out.data() + dst_pos, &dst_avail,
+                              raw.data() + src_pos, &src_avail, nullptr);
+        if (LZ4F_isError(ret)) {
+            dst_pos = 0;
+            break;
+        }
+        src_pos += src_avail;
+        dst_pos += dst_avail;
+    }
+    LZ4F_freeDecompressionContext(dctx);
+    if (dst_pos != out.size() || out.size() < 8) {
+        std::fprintf(stderr, "KRTDLRecomp: pl: shared font decode failed\n");
+        return;
+    }
+    // The pl:u service exposes decoded sfnt bytes: strip the BFTTF header
+    // and XOR-decrypt the body (see nn::fontll::ScalableFontEngineHelper::Decode).
+    auto rev32 = [](u32 v) {
+        return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+    };
+    auto load32le = [](const u8* p) -> u32 {
+        return static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8) |
+               (static_cast<u32>(p[2]) << 16) | (static_cast<u32>(p[3]) << 24);
+    };
+    const u32 w0 = load32le(out.data());
+    const bool already_decoded = (w0 == 0x18029a7fu);
+    u32 key = 0x49621806u;
+    u32 magic = 0x7f9a0218u;
+    u32 body_size = static_cast<u32>(out.size() - 8);
+    if (!already_decoded) {
+        key = (w0 == 0x1a879bd9u) ? 0xa6018502u : 0x49621806u;
+        magic = rev32(w0) ^ key;
+        body_size = rev32(load32le(out.data() + 4)) ^ key;
+    }
+    if (magic != 0x7f9a0218u || body_size > out.size() - 8) {
+        std::fprintf(stderr, "KRTDLRecomp: pl: shared font header invalid\n");
+        return;
+    }
+    std::vector<u8> sfnt(out.begin() + 8, out.begin() + 8 + body_size);
+    if (!already_decoded) {
+        const u8 kb[4] = {static_cast<u8>(key >> 24), static_cast<u8>(key >> 16),
+                          static_cast<u8>(key >> 8), static_cast<u8>(key)};
+        for (size_t i = 0; i < sfnt.size(); ++i) sfnt[i] ^= kb[i & 3];
+    }
+    g_pl_font_blob = std::move(sfnt);
+}
+
 VirtualRomfs& GetVirtualRomfs() {
     static VirtualRomfs* romfs = new VirtualRomfs();
     if (!romfs->attempted) romfs->Build();
     return *romfs;
 }
 
+// ---------------------------------------------------------------------------
+// Guest threads and process-wide synchronization.
+// Guest code runs cooperatively under g_exec_mutex; blocking SVCs release it
+// while their host thread sleeps so another guest thread can run.
+// ---------------------------------------------------------------------------
+namespace GuestThreading {
+
+struct GuestThread {
+    u32 handle = 1;
+    SrCpuState* cpu = nullptr;
+    u64 entry = 0;
+    u64 arg = 0;
+    bool exited = false;
+    std::thread host;
+    std::condition_variable cv;
+    bool wake = false;
+    u32 wait_result = 0;
+    u64 wait_mutex = 0;
+    u64 wait_key = 0;
+    u32 wait_tag = 0;
+    bool in_mutex_queue = false;
+    u64 addr_wait_addr = 0;
+    bool addr_woken = false;
+    u32 addr_result = 0;
+};
+
+std::mutex g_exec_mutex;
+thread_local bool t_exec_held = false;
+thread_local GuestThread* t_current_thread = nullptr;
+std::mutex g_sched_mutex;
+std::unordered_map<u32, std::unique_ptr<GuestThread>> g_threads;
+std::vector<GuestThread*> g_mutex_waiters;
+std::vector<GuestThread*> g_cv_waiters;
+std::vector<GuestThread*> g_addr_waiters;
+constexpr u32 kHandleWaitMask = 0x40000000u;
+u32 g_next_thread_handle = 0x8000;
+u32 g_tls_slots = 0;
+constexpr u64 kThreadTlsBase = 0x7E10000000ULL;
+constexpr u64 kThreadTlsStride = 0x5000ULL;
+
+std::atomic<u32> g_exec_holder{0};
+
+void AcquireExec() {
+    if (!t_exec_held) {
+        g_exec_mutex.lock();
+        t_exec_held = true;
+        g_exec_holder.store(t_current_thread ? t_current_thread->handle : 1u);
+    }
+}
+
+void ReleaseExec() {
+    if (t_exec_held) {
+        g_exec_holder.store(0);
+        t_exec_held = false;
+        g_exec_mutex.unlock();
+    }
+}
+
+void ExecUnlock() { ReleaseExec(); }
+
+void ExecRelock() { AcquireExec(); }
+
+void ExecPause(std::chrono::nanoseconds dur) {
+    ExecUnlock();
+    std::this_thread::sleep_for(dur);
+    ExecRelock();
+}
+
+GuestThread* CurrentThread(SrCpuState* cpu) {
+    if (!t_current_thread) {
+        auto t = std::make_unique<GuestThread>();
+        GuestThread* p = t.get();
+        p->handle = 1;
+        p->cpu = cpu;
+        {
+            std::lock_guard<std::mutex> lk(g_sched_mutex);
+            g_threads[p->handle] = std::move(t);
+        }
+        t_current_thread = p;
+    }
+    return t_current_thread;
+}
+
+GuestThread* FindThread(u32 handle) {
+    std::lock_guard<std::mutex> lk(g_sched_mutex);
+    auto it = g_threads.find(handle);
+    return it == g_threads.end() ? nullptr : it->second.get();
+}
+
+void RemoveFrom(std::vector<GuestThread*>& v, GuestThread* t) {
+    v.erase(std::remove(v.begin(), v.end(), t), v.end());
+}
+
+void HandoffMutexLocked(SrCpuState* cpu, u64 addr) {
+    GuestThread* next = nullptr;
+    for (GuestThread* t : g_mutex_waiters) {
+        if (t->wait_mutex == addr) { next = t; break; }
+    }
+    if (!next) {
+        ::sr_rt_store(cpu, addr, 0, 4);
+        return;
+    }
+    bool more = false;
+    for (GuestThread* t : g_mutex_waiters) {
+        if (t != next && t->wait_mutex == addr) { more = true; break; }
+    }
+    RemoveFrom(g_mutex_waiters, next);
+    next->in_mutex_queue = false;
+    const u32 word = next->wait_tag | (more ? kHandleWaitMask : 0u);
+    ::sr_rt_store(cpu, addr, word, 4);
+    next->wake = true;
+    next->wait_result = 0;
+    next->cv.notify_all();
+}
+
+void CreateGuestThread(SrCpuState* cpu) {
+    const u64 entry = cpu->x[1];
+    const u64 arg = cpu->x[2];
+    const u64 sp = cpu->x[3];
+    auto t = std::make_unique<GuestThread>();
+    const u32 handle = g_next_thread_handle++;
+    t->handle = handle;
+    t->entry = entry;
+    t->arg = arg;
+    auto* ncpu = new SrCpuState();
+    std::memset(ncpu, 0, sizeof(SrCpuState));
+    ncpu->pc = entry;
+    ncpu->x[0] = arg;
+    ncpu->sp = sp & ~0xFULL;
+    ncpu->x[30] = 0;
+    const u32 slot = g_tls_slots++;
+    const u64 guest_slot = kThreadTlsBase + static_cast<u64>(slot) * kThreadTlsStride;
+    unsigned char* host_slot = static_cast<unsigned char*>(std::calloc(1, static_cast<size_t>(kThreadTlsStride)));
+    if (host_slot != nullptr) {
+        ::sr_guest_memory_map(guest_slot, host_slot, kThreadTlsStride, 1);
+        const u64 tlr = guest_slot;
+        const u64 tp = guest_slot + 0x1000ULL + 0x2000ULL;
+        std::memcpy(host_slot + 0x1F0, &tp, 8);
+        std::memcpy(host_slot + 0x110, &handle, 4);
+        ncpu->tpidr_el0 = tp;
+        ncpu->tpidrro_el0 = tlr;
+    }
+    t->cpu = ncpu;
+    {
+        std::lock_guard<std::mutex> lk(g_sched_mutex);
+        g_threads[handle] = std::move(t);
+    }
+    cpu->x[0] = 0;
+    cpu->x[1] = handle;
+}
+
+void StartGuestThread(SrCpuState* cpu) {
+    const u32 handle = static_cast<u32>(cpu->x[0]);
+    GuestThread* t = FindThread(handle);
+    if (!t) {
+        cpu->x[0] = 0xE401;
+        return;
+    }
+    if (!t->host.joinable()) {
+        GuestThread* target = t;
+        t->host = std::thread([target]() {
+            t_current_thread = target;
+            sr_thread_set_cpu_state(target->cpu);
+            // Initialize the host-thread exec-lock holder identity lazily via AcquireExec.
+
+            sr_cpu_execute(target->cpu, nullptr, target->cpu->pc);
+            {
+                std::lock_guard<std::mutex> lk(g_sched_mutex);
+                target->exited = true;
+            }
+            target->cv.notify_all();
+        });
+        t->host.detach();
+    }
+    cpu->x[0] = 0;
+}
+
+void WaitSynchronization(SrCpuState* cpu) {
+    const u32 count = static_cast<u32>(cpu->x[2]);
+    if (count == 0 || count > 64) {
+        cpu->x[0] = 0xEE01;
+        cpu->x[1] = 0;
+        return;
+    }
+    const u64 handles_ptr = cpu->x[1];
+    const s64 timeout = static_cast<s64>(cpu->x[3]);
+    const u32 first = static_cast<u32>(::sr_rt_load(cpu, handles_ptr, 4, 0));
+    GuestThread* target = FindThread(first);
+    if (target && target->handle != 1) {
+        const auto deadline = timeout > 0
+            ? std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout)
+            : std::chrono::steady_clock::time_point::max();
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(g_sched_mutex);
+                if (target->exited) { cpu->x[0] = 0; cpu->x[1] = 0; return; }
+            }
+            if (timeout == 0 ||
+                (timeout > 0 && std::chrono::steady_clock::now() >= deadline)) {
+                cpu->x[0] = 0xEA01;
+                cpu->x[1] = 0;
+                return;
+            }
+            ExecPause(std::chrono::milliseconds(1));
+        }
+    }
+    // Event handles: wait until signaled or timeout.
+    if (first >= 0x5000u && first < 0x6000u) {
+        auto ev = hle_find_event(first);
+        const auto deadline = timeout > 0
+            ? std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout)
+            : std::chrono::steady_clock::time_point::max();
+        for (;;) {
+            if (ev && ev->signaled.load()) {
+                ev->signaled.store(false);
+                cpu->x[0] = 0;
+                cpu->x[1] = 0;
+                return;
+            }
+            if (timeout == 0 ||
+                (timeout > 0 && std::chrono::steady_clock::now() >= deadline)) {
+                cpu->x[0] = 0xEA01;
+                cpu->x[1] = 0;
+                return;
+            }
+            auto wait_ns = std::chrono::milliseconds(2);
+            if (timeout > 0) {
+                auto rem = deadline - std::chrono::steady_clock::now();
+                if (rem < wait_ns) wait_ns = std::chrono::duration_cast<std::chrono::milliseconds>(rem);
+                if (wait_ns.count() <= 0) wait_ns = std::chrono::milliseconds(1);
+            }
+            ExecPause(wait_ns);
+        }
+    }
+    cpu->x[0] = 0;
+    cpu->x[1] = 0;
+}
+
+void ArbitrateLock(SrCpuState* cpu) {
+    const u32 owner_tag = static_cast<u32>(cpu->x[0]);
+    const u64 addr = cpu->x[1];
+    const u32 self_tag = static_cast<u32>(cpu->x[2]);
+    GuestThread* t = CurrentThread(cpu);
+    std::unique_lock<std::mutex> lk(g_sched_mutex);
+    const u32 cur = static_cast<u32>(::sr_rt_load(cpu, addr, 4, 0));
+    if (cur != (owner_tag | kHandleWaitMask)) {
+        lk.unlock();
+        cpu->x[0] = 0;
+        return;
+    }
+    t->wake = false;
+    t->wait_result = 0;
+    t->wait_mutex = addr;
+    t->wait_tag = self_tag;
+    t->in_mutex_queue = true;
+    g_mutex_waiters.push_back(t);
+    lk.unlock();
+    ExecUnlock();
+    lk.lock();
+    t->cv.wait(lk, [&] { return t->wake; });
+    const u32 res = t->wait_result;
+    lk.unlock();
+    ExecRelock();
+    cpu->x[0] = res;
+}
+
+void ArbitrateUnlock(SrCpuState* cpu) {
+    const u64 addr = cpu->x[0];
+    std::lock_guard<std::mutex> lk(g_sched_mutex);
+    HandoffMutexLocked(cpu, addr);
+    cpu->x[0] = 0;
+}
+
+void WaitProcessWideKeyAtomic(SrCpuState* cpu) {
+    const u64 mutex = cpu->x[0];
+    const u64 cv_key = cpu->x[1];
+    const u32 tag = static_cast<u32>(cpu->x[2]);
+    const s64 timeout = static_cast<s64>(cpu->x[3]);
+    GuestThread* t = CurrentThread(cpu);
+    std::unique_lock<std::mutex> lk(g_sched_mutex);
+    t->wake = false;
+    t->wait_result = 0;
+    t->wait_mutex = mutex;
+    t->wait_key = cv_key;
+    t->wait_tag = tag;
+    t->in_mutex_queue = false;
+    g_cv_waiters.push_back(t);
+    ::sr_rt_store(cpu, cv_key, 1, 4);
+    HandoffMutexLocked(cpu, mutex);
+    lk.unlock();
+    ExecUnlock();
+    lk.lock();
+    bool ok = true;
+    if (timeout == 0) {
+        ok = false;
+    } else if (timeout < 0) {
+        t->cv.wait(lk, [&] { return t->wake; });
+    } else {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout);
+        ok = t->cv.wait_until(lk, deadline, [&] { return t->wake; });
+    }
+    lk.unlock();
+    ExecRelock();
+    lk.lock();
+    if (!ok && t->wake) ok = true;
+    if (!ok) {
+        RemoveFrom(g_cv_waiters, t);
+        if (t->in_mutex_queue) {
+            RemoveFrom(g_mutex_waiters, t);
+            t->in_mutex_queue = false;
+        }
+        bool others = false;
+        for (GuestThread* w : g_cv_waiters) {
+            if (w->wait_key == cv_key) { others = true; break; }
+        }
+        if (!others) ::sr_rt_store(cpu, cv_key, 0, 4);
+        lk.unlock();
+        cpu->x[0] = 0xEA01;
+        return;
+    }
+    const u32 res = t->wait_result;
+    lk.unlock();
+    cpu->x[0] = res;
+}
+
+void SignalProcessWideKey(SrCpuState* cpu) {
+    const u64 cv_key = cpu->x[0];
+    const s32 count = static_cast<s32>(cpu->x[1]);
+    std::lock_guard<std::mutex> lk(g_sched_mutex);
+    int n = 0;
+    while (count <= 0 || n < count) {
+        GuestThread* t = nullptr;
+        for (GuestThread* w : g_cv_waiters) {
+            if (w->wait_key == cv_key) { t = w; break; }
+        }
+        if (!t) break;
+        RemoveFrom(g_cv_waiters, t);
+        ++n;
+        const u64 mutex = t->wait_mutex;
+        const u32 v = static_cast<u32>(::sr_rt_load(cpu, mutex, 4, 0));
+        if (v == 0) {
+            ::sr_rt_store(cpu, mutex, t->wait_tag, 4);
+            t->wake = true;
+            t->wait_result = 0;
+            t->cv.notify_all();
+        } else {
+            if ((v & kHandleWaitMask) == 0) {
+                ::sr_rt_store(cpu, mutex, v | kHandleWaitMask, 4);
+            }
+            if (!t->in_mutex_queue) {
+                t->in_mutex_queue = true;
+                g_mutex_waiters.push_back(t);
+            }
+        }
+    }
+    bool others = false;
+    for (GuestThread* w : g_cv_waiters) {
+        if (w->wait_key == cv_key) { others = true; break; }
+    }
+    if (!others) ::sr_rt_store(cpu, cv_key, 0, 4);
+    cpu->x[0] = 0;
+}
+
+void WaitForAddress(SrCpuState* cpu) {
+    const u64 addr = cpu->x[0];
+    const u32 arb_type = static_cast<u32>(cpu->x[1]);
+    const s32 value = static_cast<s32>(cpu->x[2]);
+    const s64 timeout = static_cast<s64>(cpu->x[3]);
+    if ((addr & 3) != 0) {
+        cpu->x[0] = 0xCC01;
+        return;
+    }
+    if (arb_type > 2) {
+        cpu->x[0] = 0xF001;
+        return;
+    }
+    GuestThread* t = CurrentThread(cpu);
+    std::unique_lock<std::mutex> lk(g_sched_mutex);
+    const s32 v = static_cast<s32>(::sr_rt_load(cpu, addr, 4, 0));
+    const bool cond = (arb_type == 2) ? (v == value) : (v < value);
+    if (!cond) {
+        lk.unlock();
+        cpu->x[0] = 0xFA01;
+        return;
+    }
+    if (arb_type == 1) {
+        ::sr_rt_store(cpu, addr, static_cast<u32>(v - 1), 4);
+    }
+    if (timeout == 0) {
+        lk.unlock();
+        cpu->x[0] = 0xEA01;
+        return;
+    }
+    t->addr_wait_addr = addr;
+    t->addr_woken = false;
+    t->addr_result = 0;
+    g_addr_waiters.push_back(t);
+    lk.unlock();
+    ExecUnlock();
+    lk.lock();
+    if (timeout < 0) {
+        t->cv.wait(lk, [&] { return t->addr_woken; });
+    } else {
+        t->cv.wait_for(lk, std::chrono::nanoseconds(timeout), [&] { return t->addr_woken; });
+    }
+    const bool woken = t->addr_woken;
+    if (!woken) RemoveFrom(g_addr_waiters, t);
+    const u32 res = woken ? t->addr_result : 0xEA01u;
+    lk.unlock();
+    ExecRelock();
+    cpu->x[0] = res;
+}
+
+void SignalToAddress(SrCpuState* cpu) {
+    const u64 addr = cpu->x[0];
+    const u32 type = static_cast<u32>(cpu->x[1]);
+    const s32 value = static_cast<s32>(cpu->x[2]);
+    const s32 count = static_cast<s32>(cpu->x[3]);
+    if ((addr & 3) != 0) {
+        cpu->x[0] = 0xCC01;
+        return;
+    }
+    if (type > 2) {
+        cpu->x[0] = 0xF001;
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_sched_mutex);
+    int waiters = 0;
+    for (GuestThread* w : g_addr_waiters) {
+        if (w->addr_wait_addr == addr) ++waiters;
+    }
+    u32 result = 0;
+    if (type != 0) {
+        const s32 cur = static_cast<s32>(::sr_rt_load(cpu, addr, 4, 0));
+        if (cur != value) {
+            result = 0xFA01;
+        } else {
+            s32 newv = value + 1;
+            if (type == 2) {
+                if (count <= 0) {
+                    newv = waiters > 0 ? value - 1 : value + 1;
+                } else if (waiters == 0) {
+                    newv = value + 1;
+                } else {
+                    const int other = waiters - 1;
+                    newv = (other < count) ? value - 1 : value;
+                }
+            }
+            if (newv != value) {
+                ::sr_rt_store(cpu, addr, static_cast<u32>(newv), 4);
+            }
+        }
+    }
+    if (result == 0) {
+        int woken = 0;
+        for (auto it = g_addr_waiters.begin();
+             it != g_addr_waiters.end() && (count <= 0 || woken < count);) {
+            GuestThread* w = *it;
+            if (w->addr_wait_addr == addr) {
+                it = g_addr_waiters.erase(it);
+                w->addr_woken = true;
+                w->addr_result = 0;
+                w->cv.notify_all();
+                ++woken;
+            } else {
+                ++it;
+            }
+        }
+    }
+    cpu->x[0] = result;
+}
+
+} // namespace GuestThreading
+
 void sr_rt_call(SrCpuState* cpu, u64 target) {
     g_lookup_kind = "call";
+    if (cpu && target == 0x7101eb5eb0ULL) {
+        // GPU syncpoint wait: model immediate completion by advancing the
+        // syncpoint shim value to the requested target.
+        const u64 o = cpu->x[0];
+        if (o >= 0x100000ULL) {
+            const u32 type = static_cast<u32>(::sr_rt_load(cpu, o + 8, 4, 0));
+            const u64 d19 = static_cast<u64>(::sr_rt_load(cpu, o, 8, 0));
+            if (type == 2 && d19 >= 0x100000ULL) {
+                const u32 idx = static_cast<u32>(::sr_rt_load(cpu, o + 0x10, 4, 0));
+                const u32 tgt = static_cast<u32>(::sr_rt_load(cpu, o + 0x14, 4, 0));
+                const u64 p1 = static_cast<u64>(::sr_rt_load(cpu, d19 + 0x19e8, 8, 0));
+                if (p1 >= 0x100000ULL && (::sr_rt_load(cpu, p1 + 0x10, 1, 0) & 1) == 0) {
+                    const u64 base = static_cast<u64>(::sr_rt_load(cpu, p1 + 0x70, 8, 0));
+                    if (base >= 0x100000ULL) {
+                        const u64 addr = base + static_cast<u64>(idx) * 16ULL;
+                        const u32 cur = static_cast<u32>(::sr_rt_load(cpu, addr, 4, 0));
+                        if (static_cast<int>(cur) < static_cast<int>(tgt)) {
+                            ::sr_rt_store(cpu, addr, tgt, 4);
+                        }
+                    }
+                }
+            }
+        }
+    }
     GuestFunction fn = sr_rt_lookup_target(cpu, target);
     if (fn) fn(cpu);
 }
@@ -509,9 +1237,26 @@ void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
             cpu->x[1] = kGuestHeapBase;
             break;
         }
+        case 0x13: {  // MapSharedMemory(handle=x0, address=x1, size=x2, perm=w3)
+            const u64 addr = cpu->x[1] & ~0xFFFULL;
+            const u64 map_size = (cpu->x[2] + 0xFFFULL) & ~0xFFFULL;
+            if (map_size != 0 && map_size <= 0x40000000ULL) {
+                void* host = std::calloc(1, static_cast<size_t>(map_size));
+                if (host && g_pl_font_handle != 0 && cpu->x[0] == g_pl_font_handle) {
+                    EnsurePlSharedFont();
+                    const size_t n = g_pl_font_blob.size() < map_size ? g_pl_font_blob.size()
+                                                                      : static_cast<size_t>(map_size);
+                    if (n != 0) std::memcpy(host, g_pl_font_blob.data(), n);
+                }
+                if (host) {
+                    ::sr_guest_memory_map(addr, host, map_size, 1);
+                }
+            }
+            cpu->x[0] = 0;
+            break;
+        }
         case 0x02:  // SetMemoryPermission
         case 0x03:  // SetMemoryAttribute
-        case 0x13:  // MapSharedMemory
         case 0x14:  // UnmapSharedMemory
         case 0x2D:  // UnmapPhysicalMemory
             cpu->x[0] = 0;
@@ -535,14 +1280,31 @@ void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
             cpu->x[0] = 0;
             break;
         case 0x08: {  // CreateThread(out_handle=x0, func=x1, arg=x2, sp=x3, prio=w4, core=w5)
-            static u64 next_thread_handle = 0x2000;
-            cpu->x[0] = 0;
-            cpu->x[1] = next_thread_handle++;
+            GuestThreading::CreateGuestThread(cpu);
             break;
         }
         case 0x09:  // StartThread(handle=x0)
+            GuestThreading::StartGuestThread(cpu);
+            break;
+        case 0x0A:  // ExitThread
+            {
+                GuestThreading::GuestThread* t = GuestThreading::CurrentThread(cpu);
+                std::lock_guard<std::mutex> lk(GuestThreading::g_sched_mutex);
+                t->exited = true;
+            }
             cpu->x[0] = 0;
             break;
+        case 0x0B: {  // SleepThread(ns)
+            const s64 ns = static_cast<s64>(cpu->x[0]);
+            if (ns > 0) {
+                const s64 capped = ns > 100000000LL ? 100000000LL : ns;
+                GuestThreading::ExecPause(std::chrono::nanoseconds(capped));
+            } else {
+                GuestThreading::ExecPause(std::chrono::microseconds(50));
+            }
+            cpu->x[0] = 0;
+            break;
+        }
         case 0x0C:  // GetThreadPriority(out=x0, handle=x1) -> W0=result, X1=priority
             cpu->x[0] = 0;
             cpu->x[1] = 0x2C;
@@ -606,41 +1368,67 @@ void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
                          static_cast<unsigned long long>(cpu->pc));
             cpu->x[0] = 0;
             break;
-        case 0x0A:  // ExitThread (real ID conflicts with custom table)
-        case 0x0B:  // SleepThread (real ID conflicts with custom table)
-            cpu->x[0] = 0;
-            break;
+
         case 0x10:  // GetCurrentProcessorNumber
             cpu->x[0] = 0;
             break;
-        case 0x11:  // SignalEvent
-        case 0x12:  // ClearEvent
+        case 0x11:  // SignalEvent(handle=x0)
+            hle_set_event(static_cast<u32>(cpu->x[0]), true);
             cpu->x[0] = 0;
             break;
+        case 0x12:  // ClearEvent(handle=x0)
+            hle_set_event(static_cast<u32>(cpu->x[0]), false);
+            cpu->x[0] = 0;
+            break;
+        case 0x17: {  // ResetSignal(handle=x0)
+            const u32 h = static_cast<u32>(cpu->x[0]);
+            if (h >= 0x5000u && h < 0x6000u) {
+                cpu->x[0] = hle_reset_event(h) ? 0u : 0xFA01u;
+            } else {
+                cpu->x[0] = 0;
+            }
+            break;
+        }
+        case 0x19:  // CancelSynchronization
+            cpu->x[0] = 0;
+            break;
+        case 0x45: {  // CreateEvent(out_readable=x0, out_writable=x1)
+            const u32 h1 = hle_new_event(false);
+            auto st = hle_find_event(h1);
+            const u32 h2 = g_next_event_handle++;
+            {
+                std::lock_guard<std::mutex> lk(g_event_mutex);
+                g_events[h2] = st;
+            }
+            cpu->x[0] = 0;
+            cpu->x[1] = h1;
+            cpu->x[2] = h2;
+            break;
+        }
         case 0x15: {  // CreateTransferMemory(out=x0, addr=x1, size=x2, perm=w3)
             static u64 next_transfer_handle = 0x3000;
+            const u64 th = next_transfer_handle++;
             cpu->x[0] = 0;
-            cpu->x[1] = next_transfer_handle++;
+            cpu->x[1] = th;
             break;
         }
         case 0x16:  // CloseHandle
-        case 0x17:  // ResetSignal
-        case 0x19:  // CancelSynchronization
-        case 0x1A:  // ArbitrateLock
-        case 0x1B:  // ArbitrateUnlock
-        case 0x1C:  // WaitProcessWideKeyAtomic
-        case 0x1D:  // SignalProcessWideKey
             cpu->x[0] = 0;
             break;
+        case 0x1A:  // ArbitrateLock(thread_handle=w0, address=x1, tag=w2)
+            GuestThreading::ArbitrateLock(cpu);
+            break;
+        case 0x1B:  // ArbitrateUnlock(address=x0)
+            GuestThreading::ArbitrateUnlock(cpu);
+            break;
+        case 0x1C:  // WaitProcessWideKeyAtomic(address=x0, cv=x1, tag=w2, timeout=x3)
+            GuestThreading::WaitProcessWideKeyAtomic(cpu);
+            break;
+        case 0x1D:  // SignalProcessWideKey(address=x0, count=w1)
+            GuestThreading::SignalProcessWideKey(cpu);
+            break;
         case 0x18: {  // WaitSynchronization(out_index=x0, handles=x1, count=w2, timeout=x3)
-            const u32 count = static_cast<u32>(cpu->x[2]);
-            if (count == 0 || count > 64) {
-                cpu->x[0] = 0xEE01;  // OutOfRange
-                cpu->x[1] = 0;
-                break;
-            }
-            cpu->x[0] = 0;
-            cpu->x[1] = 0;  // index of the signaled handle
+            GuestThreading::WaitSynchronization(cpu);
             break;
         }
         case 0x1E:  // GetSystemTick
@@ -811,15 +1599,65 @@ void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
                     u32 out_handle = 0;
                     u32 out_move_handle = 0;
                     u32 out_result = 0;
+                    struct HipcBuf { u64 addr; u64 size; };
+                    HipcBuf xbufs[16] = {}, abufs[16] = {}, bbufs[16] = {}, wbufs[16] = {};
+                    u32 n_xbufs = 0, n_abufs = 0, n_bbufs = 0, n_wbufs = 0;
+                    u64 nv_raw = 0;
+                    {
+                        const u32 nx = (h0 >> 16) & 0xFu;
+                        const u32 na = (h0 >> 20) & 0xFu;
+                        const u32 nb = (h0 >> 24) & 0xFu;
+                        const u32 nw = (h0 >> 28) & 0xFu;
+                        u64 p = buf + 8;
+                        if (h1 & 0x80000000u) {
+                            const u32 sp = load32(p);
+                            p += 4;
+                            if (sp & 1u) p += 8;
+                            const u32 ncopy = (sp >> 1) & 0xFu;
+                            const u32 nmove = (sp >> 5) & 0xFu;
+                            p += static_cast<u64>(ncopy + nmove) * 4;
+                        }
+                        for (u32 i = 0; i < nx && i < 16; ++i) {
+                            const u32 w0 = load32(p), w1 = load32(p + 4);
+                            xbufs[n_xbufs].size = (w0 >> 16) & 0xFFFFu;
+                            xbufs[n_xbufs].addr = static_cast<u64>(w1) |
+                                (static_cast<u64>((w0 >> 12) & 0xFu) << 32) |
+                                (static_cast<u64>((w0 >> 6) & 0x3Fu) << 36);
+                            ++n_xbufs;
+                            p += 8;
+                        }
+                        auto parse_map = [&](u32 count, HipcBuf* dst, u32& n) {
+                            for (u32 i = 0; i < count && i < 16; ++i) {
+                                const u32 w0 = load32(p), w1 = load32(p + 4), w2 = load32(p + 8);
+                                dst[n].size = static_cast<u64>(w0) |
+                                    (static_cast<u64>((w2 >> 24) & 0xFu) << 32);
+                                dst[n].addr = static_cast<u64>(w1) |
+                                    (static_cast<u64>((w2 >> 28) & 0xFu) << 32) |
+                                    (static_cast<u64>((w2 >> 2) & 0x3FFFFFu) << 36);
+                                ++n;
+                                p += 12;
+                            }
+                        };
+                        parse_map(na, abufs, n_abufs);
+                        parse_map(nb, bbufs, n_bbufs);
+                        parse_map(nw, wbufs, n_wbufs);
+                        nv_raw = buf + (((p - buf) + 15u) & ~15ULL);
+                    }
+                    auto put_out_u32 = [&](u32 off, u32 v) {
+                        out_data[off + 0] = static_cast<u8>(v);
+                        out_data[off + 1] = static_cast<u8>(v >> 8);
+                        out_data[off + 2] = static_cast<u8>(v >> 16);
+                        out_data[off + 3] = static_cast<u8>(v >> 24);
+                    };
                     auto set_out_u32 = [&](u32 v) {
-                        out_data[0] = static_cast<u8>(v);
-                        out_data[1] = static_cast<u8>(v >> 8);
-                        out_data[2] = static_cast<u8>(v >> 16);
-                        out_data[3] = static_cast<u8>(v >> 24);
+                        put_out_u32(0, v);
                         out_bytes = 4;
                     };
+                    auto put_out_u64 = [&](u32 off, u64 v) {
+                        for (u32 i = 0; i < 8; ++i) out_data[off + i] = static_cast<u8>(v >> (i * 8));
+                    };
                     auto set_out_u64 = [&](u64 v) {
-                        for (u32 i = 0; i < 8; ++i) out_data[i] = static_cast<u8>(v >> (i * 8));
+                        put_out_u64(0, v);
                         out_bytes = 8;
                     };
                     auto set_out_obj = [&](ObjKind k) {
@@ -832,7 +1670,7 @@ void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
                         g_handle_kind[h] = k;
                         out_move_handle = h;
                     };
-                    auto set_out_handle = [&]() { out_handle = g_next_event_handle++; };
+                    auto set_out_handle = [&](bool signaled = false) { out_handle = hle_new_event(signaled); };
                     switch (kind) {
                         case K_APP_SERVICE:
                             if (cmd == 0u) set_out_obj(K_APP_PROXY);  // OpenApplicationProxy
@@ -856,7 +1694,7 @@ void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
                             break;
                         case K_COMMON:
                             switch (cmd) {
-                                case 0x00u: set_out_handle(); break;  // GetEventHandle
+                                case 0x00u: set_out_handle(true); break;  // GetEventHandle (one pending message)
                                 case 0x01u: set_out_u32(0xFu); break;  // ReceiveMessage
                                 case 0x02u: set_out_u32(1u); break;  // GetThisAppletKind
                                 case 0x05u: out_data[0] = 1; out_bytes = 1; break;  // GetOperationMode
@@ -873,6 +1711,7 @@ void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
                             switch (cmd) {
                                 case 0x09u: set_out_handle(); break;  // GetLibraryAppletLaunchableEvent
                                 case 0x28u: set_out_u64(1); break;  // CreateManagedDisplayLayer
+                                case 0x2cu: put_out_u64(0, 1); put_out_u64(8, 2); out_bytes = 16; break;  // CreateManagedDisplaySeparableLayer
                                 case 0x5au: set_out_u64(0); break;  // GetAccumulatedSuspendedTickValue
                                 case 0x5bu: set_out_handle(); break;  // GetAccumulatedSuspendedTickChangedEvent
                                 default: break;
@@ -887,6 +1726,7 @@ void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
                             break;
                         case K_APP_FUNCS:
                             switch (cmd) {
+                                case 0x01u: out_result = 0x480u; break;  // PopLaunchParameter: none queued
                                 case 0x15u: set_out_u32(0u); break;  // GetDesiredLanguage
                                 case 0x82u: set_out_handle(); break;  // GetGpuErrorDetectedSystemEvent
                                 default: break;
@@ -902,7 +1742,8 @@ void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
                                 case 0xcdu:  // OpenDataStorageWithProgramIndex
                                     set_out_obj(K_STORAGE);
                                     break;
-                                default: break;
+                                default:
+                                    break;
                             }
                             break;
                         case K_STORAGE:
@@ -962,12 +1803,400 @@ void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
                             break;
                         case K_HID_SERVER:
                             if (cmd == 0u) set_out_session(K_APPLET_RESOURCE);  // CreateAppletResource
+                            else if (cmd == 0x79u) set_out_u64(0ULL);  // GetNpadJoyHoldType
                             break;
                         case K_APPLET_RESOURCE:
                             if (cmd == 0u) {  // GetSharedMemoryHandle
                                 out_handle = g_next_shmem_handle++;
                             }
                             break;
+                        case K_AUDIO_MANAGER:
+                            switch (cmd) {
+                                case 0x00u:  // OpenAudioRenderer
+                                case 0x03u:  // OpenAudioRendererForApplet
+                                    set_out_session(K_AUDIO_RENDERER);
+                                    break;
+                                case 0x01u:  // GetAudioRendererWorkBufferSize
+                                    set_out_u64(0x200000ULL);
+                                    break;
+                                case 0x02u:  // GetAudioDeviceService
+                                case 0x04u:  // GetAudioDeviceServiceWithRevisionInfo
+                                    set_out_session(K_AUDIO_DEVICE);
+                                    break;
+                                default:
+                                    break;
+                            }
+                            break;
+                        case K_AUDIO_RENDERER: {
+                            static bool audio_started = false;
+                            switch (cmd) {
+                                case 0x00u: set_out_u32(48000u); break;  // GetSampleRate
+                                case 0x01u: set_out_u32(960u); break;    // GetSampleCount
+                                case 0x02u: set_out_u32(2u); break;      // GetMixBufferCount
+                                case 0x03u: set_out_u32(audio_started ? 0u : 1u); break;  // GetState
+                                case 0x04u: {  // RequestUpdate: fill answer buffer
+                                    auto desc = [&](u32 idx, u64& addr, u64& size) {
+                                        const u64 dp = buf + 8 + static_cast<u64>(idx) * 12;
+                                        const u32 dw0 = load32(dp);
+                                        const u32 dw1 = load32(dp + 4);
+                                        const u32 dw2 = load32(dp + 8);
+                                        addr = static_cast<u64>(dw1) |
+                                               (static_cast<u64>((dw2 >> 28) & 0xFu) << 32) |
+                                               (static_cast<u64>((dw2 >> 2) & 0x3FFFFFu) << 36);
+                                        size = static_cast<u64>(dw0) |
+                                               (static_cast<u64>((dw2 >> 24) & 0xFu) << 32);
+                                    };
+                                    u64 in_addr = 0, in_size = 0, out_addr = 0, out_size = 0;
+                                    desc(0, in_addr, in_size);
+                                    desc(1, out_addr, out_size);
+                                    if (in_addr != 0 && out_addr != 0 && in_size >= 0x40 && out_size >= 0x40) {
+                                        const u32 rev = load32(in_addr);
+                                        const u64 pool_off = 0x40u + load32(in_addr + 0x04);
+                                        const u64 pools = load32(in_addr + 0x08) / 0x20u;
+                                        const u64 voices = load32(in_addr + 0x0c) / 0x170u;
+                                        const u64 effects = load32(in_addr + 0x14) / 0xc0u;
+                                        const u64 sinks = load32(in_addr + 0x1c) / 0x140u;
+                                        const u32 o_mem = static_cast<u32>(pools * 0x10u);
+                                        const u32 o_voi = static_cast<u32>(voices * 0x10u);
+                                        const u32 o_eff = static_cast<u32>(effects * 0x90u);
+                                        const u32 o_snk = static_cast<u32>(sinks * 0x20u);
+                                        const u32 total = 0x40u + 0xb0u + o_mem + o_voi +
+                                                          o_eff + o_snk + 0x10u + 0x10u;
+                                        void* host = sr_rt_guest_to_host(cpu, out_addr, out_size, 1);
+                                        if (host != nullptr) {
+                                            std::memset(host, 0, static_cast<size_t>(out_size));
+                                        } else {
+                                            for (u64 k = 0; k < out_size; k += 4) store32(out_addr + k, 0);
+                                        }
+                                        store32(out_addr + 0x00, rev);
+                                        store32(out_addr + 0x04, 0xb0u);
+                                        store32(out_addr + 0x08, o_mem);
+                                        store32(out_addr + 0x0c, o_voi);
+                                        store32(out_addr + 0x10, 0u);
+                                        store32(out_addr + 0x14, o_eff);
+                                        store32(out_addr + 0x18, 0u);
+                                        store32(out_addr + 0x1c, o_snk);
+                                        store32(out_addr + 0x20, 0x10u);
+                                        store32(out_addr + 0x24, 0u);
+                                        store32(out_addr + 0x28, 0x10u);
+                                        store32(out_addr + 0x3c, total);
+                                        for (u64 i = 0; i < pools; ++i) {
+                                            const u32 in_state = load32(in_addr + pool_off + i * 0x20u + 0x10u);
+                                            u32 out_state = 0;
+                                            if (in_state == 4u) out_state = 5u;       // RequestAttach -> Attached
+                                            else if (in_state == 2u) out_state = 3u; // RequestDetach -> Detached
+                                            store32(out_addr + 0x40 + i * 0x10u, out_state);
+                                        }
+                                    }
+                                    break;
+                                }
+                                case 0x05u: audio_started = true; break;   // Start
+                                case 0x06u: audio_started = false; break;  // Stop
+                                case 0x07u: {                              // QuerySystemEvent
+                                    set_out_handle();
+                                    const u32 evh = out_handle;
+                                    std::thread([evh]() {
+                                        for (;;) {
+                                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                                            hle_set_event(evh, true);
+                                        }
+                                    }).detach();
+                                    break;
+                                }
+                                case 0x09u: set_out_u32(0u); break;        // GetRenderingTimeLimit
+                                default: break;
+                            }
+                            break;
+                        }
+                        case K_AUDIO_DEVICE:
+                            switch (cmd) {
+                                case 0x01u:  // SetAudioDeviceOutputVolume
+                                    break;
+                                case 0x02u:  // GetAudioDeviceOutputVolume
+                                    set_out_u32(0x3F800000u);  // 1.0f
+                                    break;
+                                case 0x05u:  // GetActiveChannelCount
+                                    set_out_u32(2u);
+                                    break;
+                                case 0x06u:  // ListAudioDeviceName
+                                    set_out_u32(0u);
+                                    break;
+                                case 0x07u:  // SetAudioDeviceOutputVolume (device service)
+                                    break;
+                                default:
+                                    break;
+                            }
+                            break;
+                        case K_VI_MGR_ROOT:
+                            if (cmd == 2u || cmd == 3u) set_out_session(K_VI_APP_DISPLAY);
+                            break;
+                        case K_VI_SYS_ROOT:
+                        case K_VI_APP_ROOT:
+                            if (cmd <= 1u) set_out_session(K_VI_APP_DISPLAY);
+                            break;
+                        case K_APM_MANAGER:
+                            switch (cmd) {
+                                case 0x00u: set_out_obj(K_APM_SESSION); break;  // OpenSession
+                                case 0x01u: set_out_u32(0u); break;             // GetPerformanceMode
+                                case 0x06u: out_data[0] = 0; out_bytes = 1; break;  // IsCpuOverclockEnabled
+                                default: break;
+                            }
+                            break;
+                        case K_APM_SESSION:
+                        {
+                            static u32 apm_configs[2] = {0u, 0u};
+                            switch (cmd) {
+                                case 0x00u: {  // SetPerformanceConfiguration(mode, config)
+                                    if (req_cmif != 0) {
+                                        const u32 mode = load32(req_cmif + 16);
+                                        const u32 cfg = load32(req_cmif + 20);
+                                        if (mode < 2u) apm_configs[mode] = cfg;
+                                    }
+                                    break;
+                                }
+                                case 0x01u: {  // GetPerformanceConfiguration(mode) -> u32
+                                    const u32 mode = req_cmif != 0 ? load32(req_cmif + 16) : 0u;
+                                    set_out_u32(mode < 2u ? apm_configs[mode] : 0u);
+                                    break;
+                                }
+                                case 0x02u: break;  // SetCpuOverclockEnabled
+                                default: break;
+                            }
+                            break;
+                        }
+                        case K_NVDRV:
+                        {
+                            static u32 next_nv_fd = 1;
+                            static u32 next_nvmap_handle = 1;
+                            static std::unordered_map<u32, u32> nvmap_sizes;
+                            HipcBuf rbufs[8] = {};
+                            u32 n_rbufs = 0;
+                            {
+                                const u32 rmode = (h1 >> 10) & 0xFu;
+                                if (rmode > 2u) {
+                                    const u32 nrec = rmode - 2u;
+                                    const u64 rp = raw + static_cast<u64>(raw_words) * 4u;
+                                    for (u32 i = 0; i < nrec && i < 8; ++i) {
+                                        const u32 lo = load32(rp + i * 8u);
+                                        const u32 hi = load32(rp + i * 8u + 4u);
+                                        rbufs[n_rbufs].addr =
+                                            (static_cast<u64>(hi & 0xFFFFu) << 32) | lo;
+                                        rbufs[n_rbufs].size = static_cast<u64>(hi >> 16);
+                                        ++n_rbufs;
+                                    }
+                                }
+                            }
+                            auto nv_copy_out = [&](u64 addr, const u32* words, u32 n) {
+                                for (u32 i = 0; i < n; ++i) store32(addr + i * 4u, words[i]);
+                            };
+                            if (cmd == 0u) {  // Open(path) -> fd, err
+                                const u32 fd = next_nv_fd++;
+                                put_out_u32(0, fd);
+                                put_out_u32(4, 0u);
+                                out_bytes = 8;
+                            } else if (cmd == 1u || cmd == 11u || cmd == 12u) {  // Ioctl/Ioctl2/Ioctl3
+                                const u32 fd = nv_raw ? load32(nv_raw + 16) : 0;
+                                const u32 iocode = nv_raw ? load32(nv_raw + 20) : 0;
+                                u64 arg_addr = xbufs[0].addr;
+                                u64 arg_size = xbufs[0].size;
+                                if (n_rbufs > 0 && rbufs[0].addr != 0) {
+                                    arg_addr = rbufs[0].addr;
+                                    arg_size = rbufs[0].size != 0 ? rbufs[0].size : xbufs[0].size;
+                                }
+                                if (iocode == 0xc0080101u) {  // nvmap CREATE: {in u32 size; out u32 handle}
+                                    const u32 h = next_nvmap_handle++;
+                                    if (arg_addr && arg_size >= 8) {
+                                        nvmap_sizes[h] = load32(arg_addr);
+                                        store32(arg_addr + 4, h);
+                                    }
+                                } else if (iocode == 0xc0200104u) {  // nvmap ALLOC: no outputs
+                                    // Accept alloc for the handle produced by CREATE.
+                                } else if (iocode == 0xc00c0109u) {  // nvmap GET_SIZE: {in u32 handle; out u32 size at +8}
+                                    const u32 h = arg_addr ? load32(arg_addr) : 0;
+                                    auto it = nvmap_sizes.find(h);
+                                    if (arg_addr && arg_size >= 12) {
+                                        store32(arg_addr + 8, it == nvmap_sizes.end() ? 0u : it->second);
+                                    }
+                                } else if (iocode == 0xc0b04705u) {  // nvhost-ctrl-gpu GET_CHARACTERISTICS
+                                    static const u32 gc[40] = {
+                                        0x120u, 0xBu, 0xA1u, 1u,                    // arch, impl, rev, num_gpc
+                                        0x40000u, 0u, 0u, 0u,                       // L2 cache, onboard video mem
+                                        2u, 0x20u, 0x20000u, 0x20000u,              // tpc/gpc, bus, big/comp page
+                                        0x1Bu, 0x30000u, 1u, 0x503u,                // pde bits, big pages, gpc mask, sm ver
+                                        0x503u, 0x80u, 0x28u, 0u,                   // spa ver, warp count, va bits, reserved
+                                        0x55u, 0u,                                  // flags (u64)
+                                        0x902Du, 0xB197u, 0xB1C0u, 0xB06Fu,         // twod, threed, compute, gpfifo
+                                        0xA140u, 0xB0B5u,                           // inline-to-mem, dma copy
+                                        1u, 0u, 2u, 1u, 0u, 1u, 0x21D70u, 0u,      // fbps/ltc/rop masks
+                                        0x6230326Du, 0x67u, 0u, 0u                  // chip name "gm20b"
+                                    };
+                                    if (n_rbufs > 1 && rbufs[1].addr != 0 && rbufs[1].size >= 0xA0u) {
+                                        nv_copy_out(rbufs[1].addr, gc, 40u);
+                                    }
+                                    if (arg_addr != 0 && arg_size >= 0xB0u) {
+                                        store32(arg_addr, 0xA0u);
+                                        store32(arg_addr + 4, 0u);
+                                        nv_copy_out(arg_addr + 0x10u, gc, 40u);
+                                    }
+                                } else if (iocode == 0xc0184706u) {  // nvhost-ctrl-gpu GET_TPC_MASKS
+                                    if (n_rbufs > 1 && rbufs[1].addr != 0 && rbufs[1].size >= 4u) {
+                                        store32(rbufs[1].addr, 3u);
+                                    }
+                                    if (arg_addr != 0 && arg_size >= 0x14u) {
+                                        store32(arg_addr + 0x10u, 3u);
+                                    }
+                                } else if (iocode == 0x80044701u) {  // nvhost-ctrl-gpu ZCULL_GET_CTX_SIZE
+                                    if (arg_addr != 0 && arg_size >= 4u) store32(arg_addr, 1u);
+                                } else if (iocode == 0x80284702u) {  // nvhost-ctrl-gpu ZCULL_GET_INFO
+                                    static const u32 zi[10] = {
+                                        0x20u, 0x20u, 0x400u, 0x800u, 0x20u,
+                                        0x20u, 0xC0u, 0x20u, 0x40u, 0x10u
+                                    };
+                                    if (arg_addr != 0 && arg_size >= 0x28u) {
+                                        nv_copy_out(arg_addr, zi, 10u);
+                                    }
+                                }
+                                set_out_u32(0u);
+                            } else if (cmd == 2u) {  // Close -> err
+                                set_out_u32(0u);
+                            } else if (cmd == 3u) {  // Initialize -> err
+                                set_out_u32(0u);
+                            } else if (cmd == 4u) {  // QueryEvent -> err + copy handle
+                                set_out_u32(0u);
+                                set_out_handle(true);
+                            } else if (cmd == 5u) {  // MapSharedMem -> err
+                                set_out_u32(0u);
+                            } else if (cmd == 6u) {  // GetStatus -> err?
+                                set_out_u32(0u);
+                            } else if (cmd == 7u || cmd == 8u || cmd == 9u || cmd == 13u) {
+                                set_out_u32(0u);
+                            } else {
+                                set_out_u32(0u);
+                            }
+                            break;
+                        }
+                        case K_VI_APP_DISPLAY:
+                            switch (cmd) {
+                                case 0x3f2u:  // OpenDisplay
+                                case 0x3f3u:  // OpenDefaultDisplay
+                                    set_out_u64(1u);
+                                    break;
+                                case 0x3fcu:  // CloseDisplay
+                                case 0x44du:  // SetDisplayEnabled
+                                    break;
+                                case 0x44eu:  // GetDisplayResolution
+                                    put_out_u64(0, 1920u);
+                                    put_out_u64(8, 1080u);
+                                    out_bytes = 16;
+                                    break;
+                                case 0x64u:  // GetRelayService
+                                    set_out_session(K_VI_HOSBINDER);
+                                    break;
+                                case 0x65u:  // GetSystemDisplayService
+                                    set_out_session(K_VI_SYS_DISPLAY);
+                                    break;
+                                case 0x66u:  // GetManagerDisplayService
+                                    set_out_session(K_VI_MGR_DISPLAY);
+                                    break;
+                                case 0x7e4u:  // OpenLayer
+                                case 0x7eeu: {  // CreateStrayLayer
+                                    u64 dst = 0, dst_size = 0;
+                                    if (n_abufs >= 1 && abufs[0].size >= 0x3cu) { dst = abufs[0].addr; dst_size = abufs[0].size; }
+                                    else if (n_bbufs >= 1) { dst = bbufs[0].addr; dst_size = bbufs[0].size; }
+                                    if (dst != 0) {
+                                        const u32 nw_words[15] = {
+                                            0x28u, 0x10u, 4u, 0x38u, 2u, 1u, 0x0u, 0x0u,
+                                            0u, 0u, 0x70736964u, 0x00767264u, 0u, 0u, 0u
+                                        };
+                                        u32 w[15];
+                                        for (int i = 0; i < 15; ++i) w[i] = nw_words[i];
+                                        const u64 binder = 1;
+                                        w[6] = static_cast<u32>(binder);
+                                        w[7] = static_cast<u32>(binder >> 32);
+                                        for (int i = 0; i < 15; ++i) {
+                                            const u64 off = static_cast<u64>(i) * 4;
+                                            if (off + 4 <= dst_size) store32(dst + off, w[i]);
+                                        }
+                                    }
+                                    if (cmd == 0x7eeu) {
+                                        put_out_u64(0, 0x10000u);
+                                        put_out_u64(8, 0x3cu);
+                                        out_bytes = 16;
+                                    } else {
+                                        set_out_u64(0x3cu);
+                                    }
+                                    break;
+                                }
+                                case 0x7e5u:  // CloseLayer
+                                case 0x7e6u:  // DestroyStrayLayer
+                                    break;
+                                default:
+                                    break;
+                            }
+                            break;
+                        case K_BSD:
+                            switch (cmd) {
+                                case 0x00u: set_out_u32(0u); break;  // Initialize -> errno/status 0
+                                default: break;
+                            }
+                            break;
+                        case K_NFP_USER:
+                            if (cmd == 0x00u) set_out_obj(K_NFP_USER_OBJ);  // CreateUserInterface
+                            break;
+                        case K_NFP_USER_OBJ:
+                            break;
+                        case K_VI_HOSBINDER: {
+                            if (cmd == 0x03u) {  // TransactParcel / TransactParcelAuto
+                                const u64 rbase = nv_raw != 0 ? nv_raw : raw;
+                                const u32 code = load32(rbase + 20);
+                                u64 ob_addr = 0, ob_size = 0;
+                                for (u32 w = 2; w + 1 < raw_words; ++w) {
+                                    const u32 lo = load32(rbase + static_cast<u64>(w) * 4);
+                                    const u32 hi = load32(rbase + static_cast<u64>(w + 1) * 4);
+                                    const u64 a = (static_cast<u64>(hi & 0xFFFFu) << 32) | lo;
+                                    const u64 s = static_cast<u64>(hi >> 16);
+                                    if (a >= 0x100000ULL && a < 0x8000000000ULL && (a & 3u) == 0 &&
+                                        s >= 0x40u && s <= 0x100000u) {
+                                        ob_addr = a;
+                                        ob_size = s;
+                                        break;
+                                    }
+                                }
+                                if (ob_addr != 0 && ob_size >= 0x14u) {
+                                    store32(ob_addr + 0, 4u);    // dataSize
+                                    store32(ob_addr + 4, 0x10u); // dataOffset
+                                    store32(ob_addr + 8, 0u);    // objectsSize
+                                    store32(ob_addr + 12, 0x14u);// objectsOffset
+                                    store32(ob_addr + 16, 0u);   // status = 0
+                                }
+                            }
+                            break;
+                        }
+                        case K_PL: {
+                            if (cmd == 0x04u) {  // GetSharedMemoryHandle
+                                g_pl_font_handle = g_next_shmem_handle;
+                                out_handle = g_next_shmem_handle++;
+                            } else if (cmd == 0x05u) {  // GetSharedFont
+                                // The SDK maps the shared font region from cmd 4 and
+                                // fills SharedFontData = {type, address, size} from
+                                // the three output arrays: types, offsets, sizes.
+                                // Report the Standard shared font from shared memory.
+                                EnsurePlSharedFont();
+                                const u32 count = 1;
+                                const u32 font_size = g_pl_font_blob.empty()
+                                    ? 0x1000u
+                                    : static_cast<u32>(g_pl_font_blob.size());
+                                if (n_bbufs >= 3) {
+                                    if (bbufs[0].size >= 4) store32(bbufs[0].addr, 0u);
+                                    if (bbufs[1].size >= 4) store32(bbufs[1].addr, 0u);
+                                    if (bbufs[2].size >= 4) store32(bbufs[2].addr, font_size);
+                                }
+                                out_data[0] = 1;  // bool fonts_loaded=true
+                                put_out_u32(4, count);
+                                out_bytes = 8;
+                            }
+                            break;
+                        }
                         default:
                             break;
                     }
@@ -1047,9 +2276,10 @@ void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
             cpu->x[0] = 0;
             cpu->x[1] = 1;
             break;
-        case 0x26:  // Break
+        case 0x26: {  // Break(reason=x0, info=x1, ...)
             cpu->x[0] = 0;
             break;
+        }
         case 0x27: {  // OutputDebugString(ptr=x0, len=x1)
             const u64 ptr = cpu->x[0];
             const u64 len = cpu->x[1] > 200 ? 200 : cpu->x[1];
@@ -1099,6 +2329,14 @@ void sr_rt_handle_svc(SrCpuState* cpu, u32 svc_id) {
         case 0x2A:  // FlushEntireDataCache
         case 0x2B:  // FlushDataCache
             cpu->x[0] = 0;
+            break;
+        case 0x34:  // WaitForAddress(address=x0, type=w1, value=w2, timeout=x3)
+            GuestThreading::WaitForAddress(cpu);
+            break;
+        case 0x35:  // SignalToAddress(address=x0, type=w1, value=w2, count=w3)
+            GuestThreading::SignalToAddress(cpu);
+            break;
+        case 0x36:  // SynchronizePreemptionState
             break;
         default:
             break;
@@ -1176,7 +2414,9 @@ u64 sr_cpu_execute(SrCpuState* cpu, SrMemory* mem, u64 entry_point) {
     if (!fn) {
         return 1;
     }
+    GuestThreading::AcquireExec();
     fn(cpu);
+    GuestThreading::ReleaseExec();
     return 0;
 }
 
@@ -1273,17 +2513,109 @@ KRTDL_API void sr_v_set_lane_d(void* v_reg, int lane, double value) {
 }
 
 // Bulk load/store implementation (16 bytes = 4 floats)
-KRTDL_API void sr_v_load16(void* v_reg, const float* src) {
+KRTDL_API void sr_v_load16(void* v_reg, const void* src) {
     u64* regs = static_cast<u64*>(v_reg);
-    // Load 4 floats (16 bytes) into low and high
+    // Load 16 bytes into low and high
     regs[0] = *reinterpret_cast<const u64*>(src);
-    regs[1] = *reinterpret_cast<const u64*>(src + 2);
+    regs[1] = *reinterpret_cast<const u64*>(static_cast<const u8*>(src) + 8);
 }
 
 KRTDL_API void sr_v_store16(const void* v_reg, float* dst) {
     const u64* regs = static_cast<const u64*>(v_reg);
     *reinterpret_cast<u64*>(dst) = regs[0];
     *reinterpret_cast<u64*>(dst + 2) = regs[1];
+}
+
+// Integer vector helpers (DUP general, NEG, USHL, AND/ORR/EOR).
+// A krdtl vector register is { uint64_t low, high; } (16 little-endian
+// bytes): low is bytes 0..7 (bits 0..63), high is bytes 8..15 (bits 64..127).
+// These helpers work on the 16-byte lane view, so lane 0 is at the lowest
+// address and the results match the scalar/lane helpers above.
+KRTDL_API void sr_v_dup_gpr(void* d, uint64_t v, int esize_bits, int q) {
+    uint8_t tmp[16];
+    memset(tmp, 0, sizeof(tmp));
+    int bytes = esize_bits / 8;
+    int lanes = (q ? 16 : 8) / bytes;
+    for (int i = 0; i < lanes; ++i) {
+        memcpy(tmp + i * bytes, &v, static_cast<size_t>(bytes));
+    }
+    memcpy(d, tmp, 16);
+}
+
+KRTDL_API void sr_v_neg(void* d, const void* n, int esize_bits, int q) {
+    uint8_t nb[16];
+    uint8_t tmp[16];
+    memcpy(nb, n, 16);
+    memset(tmp, 0, sizeof(tmp));
+    int bytes = esize_bits / 8;
+    int lanes = (q ? 16 : 8) / bytes;
+    for (int i = 0; i < lanes; ++i) {
+        uint64_t v = 0;
+        memcpy(&v, nb + i * bytes, static_cast<size_t>(bytes));
+        uint64_t r = 0 - v;
+        if (esize_bits < 64) r &= ((1ULL << esize_bits) - 1ULL);
+        memcpy(tmp + i * bytes, &r, static_cast<size_t>(bytes));
+    }
+    memcpy(d, tmp, 16);
+}
+
+KRTDL_API void sr_v_ushl(void* d, const void* n, const void* m, int esize_bits, int q) {
+    uint8_t nb[16], mb[16];
+    uint8_t tmp[16];
+    memcpy(nb, n, 16);
+    memcpy(mb, m, 16);
+    memset(tmp, 0, sizeof(tmp));
+    int bytes = esize_bits / 8;
+    int lanes = (q ? 16 : 8) / bytes;
+    for (int i = 0; i < lanes; ++i) {
+        uint64_t v = 0, s = 0;
+        memcpy(&v, nb + i * bytes, static_cast<size_t>(bytes));
+        memcpy(&s, mb + i * bytes, static_cast<size_t>(bytes));
+        int32_t sh = static_cast<int32_t>(static_cast<int8_t>(s & 0xFF));
+        uint64_t r;
+        if (sh >= 0) {
+            r = (sh >= esize_bits) ? 0 : (v << sh);
+        } else {
+            int32_t rsh = -sh;
+            r = (rsh >= esize_bits) ? 0 : (v >> rsh);
+        }
+        if (esize_bits < 64) r &= ((1ULL << esize_bits) - 1ULL);
+        memcpy(tmp + i * bytes, &r, static_cast<size_t>(bytes));
+    }
+    memcpy(d, tmp, 16);
+}
+
+KRTDL_API void sr_v_and(void* d, const void* n, const void* m, int q) {
+    uint8_t nb[16], mb[16];
+    uint8_t tmp[16];
+    memcpy(nb, n, 16);
+    memcpy(mb, m, 16);
+    memset(tmp, 0, sizeof(tmp));
+    int total = q ? 16 : 8;
+    for (int i = 0; i < total; ++i) tmp[i] = static_cast<uint8_t>(nb[i] & mb[i]);
+    memcpy(d, tmp, 16);
+}
+
+KRTDL_API void sr_v_orr(void* d, const void* n, const void* m, int q) {
+    uint8_t nb[16], mb[16];
+    uint8_t tmp[16];
+    memcpy(nb, n, 16);
+    memcpy(mb, m, 16);
+    memset(tmp, 0, sizeof(tmp));
+    int total = q ? 16 : 8;
+    for (int i = 0; i < total; ++i) tmp[i] = static_cast<uint8_t>(nb[i] | mb[i]);
+    memcpy(d, tmp, 16);
+}
+
+KRTDL_API void sr_v_eor(void* d, const void* n, const void* m, int q) {
+    uint8_t nb[16], mb[16];
+    uint8_t tmp[16];
+    memcpy(nb, n, 16);
+    memcpy(mb, m, 16);
+    memset(tmp, 0, sizeof(tmp));
+    int total = q ? 16 : 8;
+    for (int i = 0; i < total; ++i) tmp[i] = static_cast<uint8_t>(nb[i] ^ mb[i]);
+    memcpy(d, tmp, 16);
 }
 
 } // namespace kr
@@ -1360,12 +2692,36 @@ KRTDL_API void sr_v_set_lane_d(void* v_reg, int lane, double value) {
     kr::sr_v_set_lane_d(v_reg, lane, value);
 }
 
-KRTDL_API void sr_v_load16(void* v_reg, const float* src) {
+KRTDL_API void sr_v_load16(void* v_reg, const void* src) {
     kr::sr_v_load16(v_reg, src);
 }
 
 KRTDL_API void sr_v_store16(const void* v_reg, float* dst) {
     kr::sr_v_store16(v_reg, dst);
+}
+
+KRTDL_API void sr_v_dup_gpr(void* d, uint64_t v, int esize_bits, int q) {
+    kr::sr_v_dup_gpr(d, v, esize_bits, q);
+}
+
+KRTDL_API void sr_v_neg(void* d, const void* n, int esize_bits, int q) {
+    kr::sr_v_neg(d, n, esize_bits, q);
+}
+
+KRTDL_API void sr_v_ushl(void* d, const void* n, const void* m, int esize_bits, int q) {
+    kr::sr_v_ushl(d, n, m, esize_bits, q);
+}
+
+KRTDL_API void sr_v_and(void* d, const void* n, const void* m, int q) {
+    kr::sr_v_and(d, n, m, q);
+}
+
+KRTDL_API void sr_v_orr(void* d, const void* n, const void* m, int q) {
+    kr::sr_v_orr(d, n, m, q);
+}
+
+KRTDL_API void sr_v_eor(void* d, const void* n, const void* m, int q) {
+    kr::sr_v_eor(d, n, m, q);
 }
 
 KRTDL_API void sr_rt_call(GuestContext* ctx, uint64_t target) {

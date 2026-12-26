@@ -27,6 +27,8 @@ struct GuestMapping {
 struct ModuleImageRegion {
     uint64_t base;
     uint64_t size;
+    uint32_t type;
+    uint32_t perm;
 };
 
 std::mutex g_mapping_mutex;
@@ -116,8 +118,8 @@ bool sr_rt_query_memory(u64 addr, u64* out_base, u64* out_size,
         if (addr >= region.base && addr - region.base < region.size) {
             *out_base = region.base;
             *out_size = region.size;
-            *out_type = 3;
-            *out_perm = 5;
+            *out_type = region.type;
+            *out_perm = region.perm;
             return true;
         }
     }
@@ -191,12 +193,12 @@ KRTDL_API uint64_t sr_rt_load(GuestContext* ctx, uint64_t addr,
     void* p = kr::sr_rt_guest_to_host(
         reinterpret_cast<kr::SrCpuState*>(ctx), addr, size, 0);
     if (!p) {
-        static int faults = 0;
-        if (faults++ < 16) {
-            std::fprintf(stderr, "KRTDLRecomp: unmapped load at 0x%llx (size %u, pc=0x%llx)\n",
-                         static_cast<unsigned long long>(addr), size,
-                         static_cast<unsigned long long>(ctx ? ctx->pc : 0));
-        }
+        std::fprintf(stderr,
+                     "KRTDLRecomp: unmapped load at 0x%llx (size %u, pc=0x%llx, lr=0x%llx, sp=0x%llx)\n",
+                     static_cast<unsigned long long>(addr), size,
+                     static_cast<unsigned long long>(ctx ? ctx->pc : 0),
+                     static_cast<unsigned long long>(ctx ? ctx->x[30] : 0),
+                     static_cast<unsigned long long>(ctx ? ctx->sp : 0));
         return 0;
     }
     uint64_t value = 0;
@@ -217,12 +219,12 @@ KRTDL_API void sr_rt_store(GuestContext* ctx, uint64_t addr,
     void* p = kr::sr_rt_guest_to_host(
         reinterpret_cast<kr::SrCpuState*>(ctx), addr, size, 1);
     if (!p) {
-        static int faults = 0;
-        if (faults++ < 16) {
-            std::fprintf(stderr, "KRTDLRecomp: unmapped store at 0x%llx (size %u, pc=0x%llx)\n",
-                         static_cast<unsigned long long>(addr), size,
-                         static_cast<unsigned long long>(ctx ? ctx->pc : 0));
-        }
+        std::fprintf(stderr,
+                     "KRTDLRecomp: unmapped store at 0x%llx (size %u, pc=0x%llx, lr=0x%llx, sp=0x%llx)\n",
+                     static_cast<unsigned long long>(addr), size,
+                     static_cast<unsigned long long>(ctx ? ctx->pc : 0),
+                     static_cast<unsigned long long>(ctx ? ctx->x[30] : 0),
+                     static_cast<unsigned long long>(ctx ? ctx->sp : 0));
         return;
     }
     std::memcpy(p, &value, size);
@@ -259,7 +261,7 @@ KRTDL_API void sr_rt_store_f64(GuestContext* ctx, uint64_t addr,
 KRTDL_API uint64_t sr_rt_ror(uint64_t value, uint32_t amount,
                              uint32_t width) {
     if (width == 0) width = 64;
-    const uint32_t mask = width >= 64 ? 63u : ((1u << width) - 1u);
+    const uint32_t mask = width >= 64 ? 63u : 31u;
     uint32_t n = amount & mask;
     if (width >= 64) {
         return n == 0 ? value : (value >> n) | (value << (64 - n));
@@ -685,7 +687,21 @@ KRTDL_API bool sr_rt_map_nso_modules(const char* game_path,
             add(info.text_mem_off, info.text.size(), false);
             add(info.rodata_mem_off, info.rodata.size(), false);
             add(info.data_mem_off, info.data.size() + info.bss_size, true);
-            g_module_regions.push_back(ModuleImageRegion{module.base, module.image_size});
+            auto add_region = [&](uint64_t off, uint64_t size, uint32_t type, uint32_t perm) {
+                if (size == 0) return;
+                if (off + size < off) return;
+                const uint64_t start = off & ~0xFFFULL;
+                const uint64_t end = (off + size + 0xFFFULL) & ~0xFFFULL;
+                if (end <= start || start >= module.image_size) return;
+                const uint64_t clipped_end = end < module.image_size ? end : module.image_size;
+                g_module_regions.push_back(ModuleImageRegion{
+                    module.base + start, clipped_end - start, type, perm});
+            };
+            // Module text/rodata are CodeStatic (3); data/bss are CodeMutable (4).
+            // rtld scans for module headers using type 3 + perm 5.
+            add_region(info.text_mem_off, info.text.size(), 3u, 5u);
+            add_region(info.rodata_mem_off, info.rodata.size(), 3u, 1u);
+            add_region(info.data_mem_off, info.data.size() + info.bss_size, 4u, 3u);
             g_owned_blocks.push_back(module.host);
             module.host = nullptr;
         }

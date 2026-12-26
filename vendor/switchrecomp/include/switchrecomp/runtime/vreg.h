@@ -141,6 +141,92 @@ static inline void sr_v_store16(const sr_vreg* r, void* dst) {
     memcpy(dst, r->bytes, 16);
 }
 
+/* ------------------------------------------------------------------ */
+/* Integer vector helpers (DUP general, NEG, USHL, AND/ORR/EOR).       */
+/* Writes always zero the 128-bit upper bits when Q == 0.             */
+/* ------------------------------------------------------------------ */
+
+// DUP Vd.<T>, Wn: broadcast the low |esize_bits| of |v| to all lanes.
+static inline void sr_v_dup_gpr(sr_vreg* d, uint64_t v, int esize_bits, int q) {
+    uint8_t tmp[16];
+    memset(tmp, 0, sizeof(tmp));
+    int bytes = esize_bits / 8;
+    int lanes = (q ? 16 : 8) / bytes;
+    for (int i = 0; i < lanes; ++i) {
+        memcpy(tmp + i * bytes, &v, (size_t)bytes);
+    }
+    memcpy(d->bytes, tmp, 16);
+}
+
+// NEG (vector) Vd.<T>, Vn.<T>: two's complement negate each lane.
+static inline void sr_v_neg(sr_vreg* d, const sr_vreg* n, int esize_bits, int q) {
+    uint8_t tmp[16];
+    memset(tmp, 0, sizeof(tmp));
+    int bytes = esize_bits / 8;
+    int lanes = (q ? 16 : 8) / bytes;
+    for (int i = 0; i < lanes; ++i) {
+        uint64_t v = 0;
+        memcpy(&v, n->bytes + i * bytes, (size_t)bytes);
+        uint64_t r = 0 - v;
+        if (esize_bits < 64) r &= ((1ULL << esize_bits) - 1ULL);
+        memcpy(tmp + i * bytes, &r, (size_t)bytes);
+    }
+    memcpy(d->bytes, tmp, 16);
+}
+
+// USHL (vector) Vd.<T>, Vn.<T>, Vm.<T>: per-lane unsigned variable shift.
+// Positive counts shift left; negative counts shift right (logical).
+static inline void sr_v_ushl(sr_vreg* d, const sr_vreg* n, const sr_vreg* m,
+                             int esize_bits, int q) {
+    uint8_t tmp[16];
+    memset(tmp, 0, sizeof(tmp));
+    int bytes = esize_bits / 8;
+    int lanes = (q ? 16 : 8) / bytes;
+    for (int i = 0; i < lanes; ++i) {
+        uint64_t v = 0, s = 0;
+        memcpy(&v, n->bytes + i * bytes, (size_t)bytes);
+        memcpy(&s, m->bytes + i * bytes, (size_t)bytes);
+        int32_t sh = (int32_t)(int8_t)(s & 0xFF);
+        uint64_t r;
+        if (sh >= 0) {
+            r = (sh >= esize_bits) ? 0 : (v << sh);
+        } else {
+            int32_t rsh = -sh;
+            r = (rsh >= esize_bits) ? 0 : (v >> rsh);
+        }
+        if (esize_bits < 64) r &= ((1ULL << esize_bits) - 1ULL);
+        memcpy(tmp + i * bytes, &r, (size_t)bytes);
+    }
+    memcpy(d->bytes, tmp, 16);
+}
+
+// AND (vector) Vd, Vn, Vm: bitwise AND of all 128 bits (Q=0: low 64 only).
+static inline void sr_v_and(sr_vreg* d, const sr_vreg* n, const sr_vreg* m, int q) {
+    uint8_t tmp[16];
+    memset(tmp, 0, sizeof(tmp));
+    int total = q ? 16 : 8;
+    for (int i = 0; i < total; ++i) tmp[i] = (uint8_t)(n->bytes[i] & m->bytes[i]);
+    memcpy(d->bytes, tmp, 16);
+}
+
+// ORR (vector) Vd, Vn, Vm: bitwise OR of all 128 bits (Q=0: low 64 only).
+static inline void sr_v_orr(sr_vreg* d, const sr_vreg* n, const sr_vreg* m, int q) {
+    uint8_t tmp[16];
+    memset(tmp, 0, sizeof(tmp));
+    int total = q ? 16 : 8;
+    for (int i = 0; i < total; ++i) tmp[i] = (uint8_t)(n->bytes[i] | m->bytes[i]);
+    memcpy(d->bytes, tmp, 16);
+}
+
+// EOR (vector) Vd, Vn, Vm: bitwise XOR of all 128 bits (Q=0: low 64 only).
+static inline void sr_v_eor(sr_vreg* d, const sr_vreg* n, const sr_vreg* m, int q) {
+    uint8_t tmp[16];
+    memset(tmp, 0, sizeof(tmp));
+    int total = q ? 16 : 8;
+    for (int i = 0; i < total; ++i) tmp[i] = (uint8_t)(n->bytes[i] ^ m->bytes[i]);
+    memcpy(d->bytes, tmp, 16);
+}
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

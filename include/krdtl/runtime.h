@@ -127,8 +127,16 @@ KRTDL_API double sr_v_get_lane_d(const void* v_reg, int lane);
 KRTDL_API void sr_v_set_lane_d(void* v_reg, int lane, double value);
 
 // Bulk load/store (for NEON vld1/vst1 style operations)
-KRTDL_API void sr_v_load16(void* v_reg, const float* src);  // Load 4 floats (16 bytes)
+KRTDL_API void sr_v_load16(void* v_reg, const void* src);  // Load 16 bytes
 KRTDL_API void sr_v_store16(const void* v_reg, float* dst); // Store 4 floats (16 bytes)
+
+// Integer vector helpers (DUP general, NEG, USHL, AND/ORR/EOR)
+KRTDL_API void sr_v_dup_gpr(void* d, uint64_t v, int esize_bits, int q);
+KRTDL_API void sr_v_neg(void* d, const void* n, int esize_bits, int q);
+KRTDL_API void sr_v_ushl(void* d, const void* n, const void* m, int esize_bits, int q);
+KRTDL_API void sr_v_and(void* d, const void* n, const void* m, int q);
+KRTDL_API void sr_v_orr(void* d, const void* n, const void* m, int q);
+KRTDL_API void sr_v_eor(void* d, const void* n, const void* m, int q);
 
 } // namespace kr
 
@@ -244,8 +252,16 @@ KRTDL_API double sr_v_get_lane_d(const void* v_reg, int lane);
 KRTDL_API void sr_v_set_lane_d(void* v_reg, int lane, double value);
 
 // Bulk load/store (for NEON vld1/vst1 style operations)
-KRTDL_API void sr_v_load16(void* v_reg, const float* src);  // Load 4 floats (16 bytes)
+KRTDL_API void sr_v_load16(void* v_reg, const void* src);  // Load 16 bytes
 KRTDL_API void sr_v_store16(const void* v_reg, float* dst); // Store 4 floats (16 bytes)
+
+// Integer vector helpers (DUP general, NEG, USHL, AND/ORR/EOR)
+KRTDL_API void sr_v_dup_gpr(void* d, uint64_t v, int esize_bits, int q);
+KRTDL_API void sr_v_neg(void* d, const void* n, int esize_bits, int q);
+KRTDL_API void sr_v_ushl(void* d, const void* n, const void* m, int esize_bits, int q);
+KRTDL_API void sr_v_and(void* d, const void* n, const void* m, int q);
+KRTDL_API void sr_v_orr(void* d, const void* n, const void* m, int q);
+KRTDL_API void sr_v_eor(void* d, const void* n, const void* m, int q);
 
 // Runtime helper functions (C-compatible)
 KRTDL_API void sr_cpu_init(GuestContext* cpu);
@@ -305,8 +321,16 @@ KRTDL_API double sr_v_get_lane_d(const void* v_reg, int lane);
 KRTDL_API void sr_v_set_lane_d(void* v_reg, int lane, double value);
 
 // Bulk load/store (for NEON vld1/vst1 style operations)
-KRTDL_API void sr_v_load16(void* v_reg, const float* src);  // Load 4 floats (16 bytes)
+KRTDL_API void sr_v_load16(void* v_reg, const void* src);  // Load 16 bytes
 KRTDL_API void sr_v_store16(const void* v_reg, float* dst); // Store 4 floats (16 bytes)
+
+// Integer vector helpers (DUP general, NEG, USHL, AND/ORR/EOR)
+KRTDL_API void sr_v_dup_gpr(void* d, uint64_t v, int esize_bits, int q);
+KRTDL_API void sr_v_neg(void* d, const void* n, int esize_bits, int q);
+KRTDL_API void sr_v_ushl(void* d, const void* n, const void* m, int esize_bits, int q);
+KRTDL_API void sr_v_and(void* d, const void* n, const void* m, int q);
+KRTDL_API void sr_v_orr(void* d, const void* n, const void* m, int q);
+KRTDL_API void sr_v_eor(void* d, const void* n, const void* m, int q);
 
 } // namespace kr
 

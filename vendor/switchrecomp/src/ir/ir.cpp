@@ -415,6 +415,7 @@ const char* TypeToString(TypeId id) {
         case TypeId::S64: return "S64";
         case TypeId::F32: return "F32";
         case TypeId::F64: return "F64";
+        case TypeId::H16: return "H16";
         case TypeId::Ptr: return "Ptr";
         case TypeId::V128: return "V128";
     }
@@ -469,6 +470,7 @@ TypeId StringToType(const std::string& s) {
     if (s == "S64") return TypeId::S64;
     if (s == "F32") return TypeId::F32;
     if (s == "F64") return TypeId::F64;
+    if (s == "H16") return TypeId::H16;
     if (s == "Ptr") return TypeId::Ptr;
     if (s == "V128") return TypeId::V128;
     throw std::runtime_error("unknown type: " + s);
@@ -513,6 +515,9 @@ const char* OpcodeToString(Opcode op) {
         case Opcode::Broadcast: return "Broadcast";
         case Opcode::InsertLane: return "InsertLane";
         case Opcode::ExtractLane: return "ExtractLane";
+        case Opcode::DupGpr: return "DupGpr";
+        case Opcode::Ushl: return "Ushl";
+        case Opcode::UcvtfScalar: return "UcvtfScalar";
     }
     return "Unknown";
 }
@@ -555,6 +560,9 @@ Opcode StringToOpcode(const std::string& s) {
     if (s == "Broadcast") return Opcode::Broadcast;
     if (s == "InsertLane") return Opcode::InsertLane;
     if (s == "ExtractLane") return Opcode::ExtractLane;
+    if (s == "DupGpr") return Opcode::DupGpr;
+    if (s == "Ushl") return Opcode::Ushl;
+    if (s == "UcvtfScalar") return Opcode::UcvtfScalar;
     throw std::runtime_error("unknown opcode: " + s);
 }
 

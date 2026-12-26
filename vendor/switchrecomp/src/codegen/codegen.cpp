@@ -77,13 +77,16 @@ bool IsFRegConstant(const ir::Constant* c) {
 bool IsDRegConstant(const ir::Constant* c) {
     return c->type().id == ir::TypeId::F64 && c->value() < 32;
 }
+bool IsHRegConstant(const ir::Constant* c) {
+    return c->type().id == ir::TypeId::H16 && c->value() < 32;
+}
 // SIMD stage 2: vector register index constant (V128 typed, value < 32).
 bool IsVRegConstant(const ir::Constant* c) {
     return c->type().id == ir::TypeId::V128 && c->value() < 32;
 }
 bool IsRegConstant(const ir::Constant* c) {
     return IsXRegConstant(c) || IsFRegConstant(c) || IsDRegConstant(c) ||
-           IsVRegConstant(c);
+           IsHRegConstant(c) || IsVRegConstant(c);
 }
 
 // Monotonic counter for generated block-local temporaries (names must be
@@ -126,16 +129,6 @@ void AppendSignedLiteral(u64 value, std::string& out) {
     const long long s = static_cast<long long>(static_cast<int64_t>(value));
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%lld", s);
-    out.append(buf);
-}
-
-// Append an exact-round-trip f32 literal, e.g. "(float)1.5", from raw bits.
-void AppendF32BitsLiteral(u32 bits, std::string& out) {
-    union { u32 u; float f; } m;
-    m.u = bits;
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(m.f));
-    out.append("(float)");
     out.append(buf);
 }
 
@@ -183,6 +176,12 @@ void Stringify(const ir::Value* v, std::string& out) {
             out.append("sr_v_get_d(&ctx->v[");
             AppendDec(out, c->value());
             out.append("])");
+            return;
+        }
+        if (IsHRegConstant(c)) {
+            out.append("(ctx->v[");
+            AppendDec(out, c->value());
+            out.append("].low & 0xFFFFu)");
             return;
         }
         if (c->type().id == ir::TypeId::F32) {
@@ -291,6 +290,26 @@ void SignedIntStringify(const ir::Value* v, std::string& out) {
         }
         AppendDec(out, c->value());
         return;
+    }
+    Stringify(v, out);
+}
+
+// UCVTF: stringify an unsigned integer source register constant so 32-bit
+// sources are truncated before conversion.
+void UnsignedIntStringify(const ir::Value* v, std::string& out) {
+    if (auto* c = dynamic_cast<const ir::Constant*>(v)) {
+        if (c->value() < 31) {
+            if (c->type().id == ir::TypeId::U32) {
+                out.append("(uint32_t)ctx->x[");
+                AppendDec(out, c->value());
+                out.append("]");
+            } else {
+                out.append("ctx->x[");
+                AppendDec(out, c->value());
+                out.push_back(']');
+            }
+            return;
+        }
     }
     Stringify(v, out);
 }
@@ -688,7 +707,7 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             const ir::TypeId dtid =
                 op0 ? op0->type().id : ir::TypeId::Void;
             if (dtid == ir::TypeId::V128) {
-                // SIMD stage 2: MOVI Vd.4S -> local 4-float array loaded via
+                // SIMD stage 2: MOVI Vd -> bit-exact 4x32 lane image loaded via
                 // sr_v_load16 (works as both C11 and C++).
                 u64 lo = 0, hi = 0;
                 if (auto* cc = dynamic_cast<const ir::Constant*>(op1)) {
@@ -696,7 +715,7 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
                     hi = cc->value_hi();
                 }
                 u64 t = NextTempId();
-                out.append("{ float sr_t");
+                out.append("{ uint32_t sr_t");
                 AppendDec(out, t);
                 out.append("[4] = {");
                 u32 lane_bits[4] = {
@@ -704,7 +723,9 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
                     static_cast<u32>(hi), static_cast<u32>(hi >> 32)};
                 for (int k = 0; k < 4; ++k) {
                     if (k) out.append(", ");
-                    AppendF32BitsLiteral(lane_bits[k], out);
+                    out.append("0x");
+                    AppendHex(out, lane_bits[k]);
+                    out.push_back('u');
                 }
                 out.append("}; sr_v_load16(&ctx->v[");
                 AppendDec(out, RegIndex(op0));
@@ -716,12 +737,52 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             const bool dff = dtid == ir::TypeId::F32;
             const bool dfd = dtid == ir::TypeId::F64;
             if (dff || dfd) {
+                // FMOV Sd/Dd, Wn/Xn: bitwise transfer from a GPR (zeroing the
+                // unused upper bits of the vector register).
+                if (auto* sc = dynamic_cast<const ir::Constant*>(op1)) {
+                    if (IsXRegConstant(sc)) {
+                        const u64 t = NextTempId();
+                        out.append(dff ? "{ uint32_t sr_t" : "{ uint64_t sr_t");
+                        AppendDec(out, t);
+                        out.append(dff ? " = (uint32_t)ctx->x[" : " = ctx->x[");
+                        AppendDec(out, sc->value());
+                        out.append("]; __builtin_memcpy(&ctx->v[");
+                        AppendDec(out, RegIndex(op0));
+                        out.append("], &sr_t");
+                        AppendDec(out, t);
+                        out.append(dff ? ", 4); __builtin_memset((char*)&ctx->v[" : ", 8); __builtin_memset((char*)&ctx->v[");
+                        AppendDec(out, RegIndex(op0));
+                        out.append(dff ? "] + 4, 0, 12); }" : "] + 8, 0, 8); }");
+                        return;
+                    }
+                }
                 out.append(dff ? "sr_v_set_s(&ctx->v[" : "sr_v_set_d(&ctx->v[");
                 AppendDec(out, RegIndex(op0));
                 out.append("], ");
                 Stringify(op1, out);
                 out.append(");");
                 return;
+            }
+            // FMOV Wd/Xd, Sn/Dn: bitwise transfer from an FP register to a GPR.
+            if (op1) {
+                if (auto* sc = dynamic_cast<const ir::Constant*>(op1)) {
+                    if (IsFRegConstant(sc) || IsDRegConstant(sc)) {
+                        const bool isd = IsDRegConstant(sc);
+                        const u64 t = NextTempId();
+                        out.append(isd ? "{ uint64_t sr_t" : "{ uint32_t sr_t");
+                        AppendDec(out, t);
+                        out.append("; __builtin_memcpy(&sr_t");
+                        AppendDec(out, t);
+                        out.append(", &ctx->v[");
+                        AppendDec(out, sc->value());
+                        out.append(isd ? "], 8); " : "], 4); ");
+                        AppendDestReg(op0, out);
+                        out.append(" = (uint64_t)sr_t");
+                        AppendDec(out, t);
+                        out.append("; }");
+                        return;
+                    }
+                }
             }
             AppendDestReg(op0, out);
             out.append(" = ");
@@ -736,6 +797,22 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             return;
         }
         case Opcode::Neg: {
+            // Vector NEG: operands {dst V128, src V128, U32 esize, U32 Q}.
+            if (op0 && op0->type().id == ir::TypeId::V128) {
+                u64 esize = 32, q = 0;
+                if (auto* c = dynamic_cast<const ir::Constant*>(ops.size() > 2 ? ops[2] : nullptr)) esize = c->value();
+                if (auto* c = dynamic_cast<const ir::Constant*>(ops.size() > 3 ? ops[3] : nullptr)) q = c->value();
+                out.append("sr_v_neg(&ctx->v[");
+                AppendDec(out, RegIndex(op0));
+                out.append("], &ctx->v[");
+                AppendDec(out, RegIndex(op1));
+                out.append("], ");
+                AppendDec(out, esize);
+                out.append(", ");
+                AppendDec(out, q);
+                out.append(");");
+                return;
+            }
             // RC-FP-004: FNEG S/D. Operands {dst FReg/DReg constant, src}.
             const bool to_d =
                 op0 && op0->type().id == ir::TypeId::F64;
@@ -881,9 +958,62 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             out.append(".u; }");
             return;
         }
+        case Opcode::Ushl: {
+            // USHL (vector): {dst V128, vn V128, vm V128, U32 esize, U32 Q}.
+            u64 esize = 32, q = 0;
+            if (auto* c = dynamic_cast<const ir::Constant*>(ops.size() > 3 ? ops[3] : nullptr)) esize = c->value();
+            if (auto* c = dynamic_cast<const ir::Constant*>(ops.size() > 4 ? ops[4] : nullptr)) q = c->value();
+            out.append("sr_v_ushl(&ctx->v[");
+            AppendDec(out, RegIndex(op0));
+            out.append("], &ctx->v[");
+            AppendDec(out, RegIndex(op1));
+            out.append("], &ctx->v[");
+            AppendDec(out, RegIndex(op2));
+            out.append("], ");
+            AppendDec(out, esize);
+            out.append(", ");
+            AppendDec(out, q);
+            out.append(");");
+            return;
+        }
+        case Opcode::DupGpr: {
+            // DUP (general): {dst V128, src GPR, U32 esize, U32 Q}.
+            u64 esize = 32, q = 0;
+            if (auto* c = dynamic_cast<const ir::Constant*>(ops.size() > 2 ? ops[2] : nullptr)) esize = c->value();
+            if (auto* c = dynamic_cast<const ir::Constant*>(ops.size() > 3 ? ops[3] : nullptr)) q = c->value();
+            out.append("sr_v_dup_gpr(&ctx->v[");
+            AppendDec(out, RegIndex(op0));
+            out.append("], (uint64_t)(");
+            Stringify(op1, out);
+            out.append("), ");
+            AppendDec(out, esize);
+            out.append(", ");
+            AppendDec(out, q);
+            out.append(");");
+            return;
+        }
         case Opcode::And:
         case Opcode::Or:
         case Opcode::Xor: {
+            if (i->type().id == ir::TypeId::V128) {
+                // Vector bitwise AND/ORR/EOR: {dst V128, vn V128, vm V128, U32 Q}.
+                const char* vfn = i->opcode() == Opcode::And ? "sr_v_and"
+                                : i->opcode() == Opcode::Or  ? "sr_v_orr"
+                                                             : "sr_v_eor";
+                u64 q = 0;
+                if (auto* c = dynamic_cast<const ir::Constant*>(ops.size() > 3 ? ops[3] : nullptr)) q = c->value();
+                out.append(vfn);
+                out.append("(&ctx->v[");
+                AppendDec(out, RegIndex(op0));
+                out.append("], &ctx->v[");
+                AppendDec(out, RegIndex(op1));
+                out.append("], &ctx->v[");
+                AppendDec(out, RegIndex(op2));
+                out.append("], ");
+                AppendDec(out, q);
+                out.append(");");
+                return;
+            }
             const char* sym = i->opcode() == Opcode::And ? " & "
                             : i->opcode() == Opcode::Or  ? " | "
                                                          : " ^ ";
@@ -1005,6 +1135,15 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             BuildAddressExpr(op1, ops.size() > 2 ? ops[2] : nullptr,
                              ops.size() > 3 ? ops[3] : nullptr,
                              ops.size() > 4 ? ops[4] : nullptr, addr);
+            if (ltid == ir::TypeId::H16) {
+                // LDR Ht: zero-extend the 16-bit value into Vt and clear the
+                // rest of the 128-bit register.
+                out.append("ctx->v["); AppendDec(out, rt);
+                out.append("].low = sr_rt_load(ctx, "); out.append(addr);
+                out.append(", 2, 0); ctx->v["); AppendDec(out, rt);
+                out.append("].high = 0;");
+                return;
+            }
             if (lf32) {
                 out.append("sr_v_set_s(&ctx->v["); AppendDec(out, rt);
                 out.append("], sr_rt_load_f32(ctx, "); out.append(addr);
@@ -1072,6 +1211,12 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
                 return;
             }
             const u64 rt = RegIndex(op1);
+            if (vtid == ir::TypeId::H16) {
+                out.append("sr_rt_store(ctx, "); out.append(addr);
+                out.append(", ctx->v["); AppendDec(out, rt);
+                out.append("].low & 0xFFFFu, 2);");
+                return;
+            }
             if (stid == ir::TypeId::V128 || vtid == ir::TypeId::V128) {
                 out.append("sr_rt_store(ctx, "); out.append(addr);
                 out.append(", ctx->v["); AppendDec(out, rt);
@@ -1204,8 +1349,13 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             out.append("return;");
             return;
         case Opcode::Call:
-            out.append("sr_rt_call(ctx, ");
-            Stringify(op0, out); out.append(");");
+            // A callee can return through a different link register value than
+            // the static return address (e.g. a helper that restores x30 from a
+            // caller-saved copy). Detect that case so the caller stops instead
+            // of falling through with the changed x30.
+            out.append("{ uint64_t sr_ret = ctx->x[30]; sr_rt_call(ctx, ");
+            Stringify(op0, out);
+            out.append("); if (ctx->x[30] != sr_ret) return; }");
             return;
         case Opcode::TailCall: {
             out.append("{ SrGuestFunction krdtl_next = sr_rt_resolve_target(ctx, ");
@@ -1285,7 +1435,9 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
                     link = c->value() != 0u;
             }
             if (link) {
-                out.append("sr_rt_call(ctx, ctx->x["); AppendDec(out, reg); out.append("]);");
+                out.append("{ uint64_t sr_ret = ctx->x[30]; sr_rt_call(ctx, ctx->x[");
+                AppendDec(out, reg);
+                out.append("]); if (ctx->x[30] != sr_ret) return; }");
             } else {
                 out.append("{ SrGuestFunction krdtl_next = sr_rt_resolve_target(ctx, ctx->x[");
                 AppendDec(out, reg);
@@ -1405,6 +1557,61 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             }
             return;
         }
+        case Opcode::Rev: {
+            const bool is32 = i->type().id == ir::TypeId::U32;
+            out.append(is32 ? "{ uint32_t sr_tmp = (uint32_t)("
+                            : "{ uint64_t sr_tmp = (uint64_t)(");
+            Stringify(op1, out);
+            out.append(is32
+                ? "); uint64_t sr_res = (uint64_t)__builtin_bswap32(sr_tmp); "
+                : "); uint64_t sr_res = (uint64_t)__builtin_bswap64(sr_tmp); ");
+            AppendDestReg(op0, out);
+            out.append(" = sr_res; }");
+            return;
+        }
+        case Opcode::Rev16: {
+            const bool is32 = i->type().id == ir::TypeId::U32;
+            out.append(is32 ? "{ uint32_t sr_tmp = (uint32_t)("
+                            : "{ uint64_t sr_tmp = (uint64_t)(");
+            Stringify(op1, out);
+            if (is32) {
+                out.append("); uint64_t sr_res = (uint64_t)(((sr_tmp & 0x00FF00FFu) << 8) | ((sr_tmp >> 8) & 0x00FF00FFu)); ");
+            } else {
+                out.append("); uint64_t sr_res = (uint64_t)(((sr_tmp & 0x00FF00FF00FF00FFULL) << 8) | ((sr_tmp >> 8) & 0x00FF00FF00FF00FFULL)); ");
+            }
+            AppendDestReg(op0, out);
+            out.append(" = sr_res; }");
+            return;
+        }
+        case Opcode::Rev32: {
+            // 64-bit: reverse byte order within each 32-bit word.
+            out.append("{ uint64_t sr_tmp = (uint64_t)(");
+            Stringify(op1, out);
+            out.append("); uint64_t sr_res = (uint64_t)((uint64_t)__builtin_bswap32((uint32_t)sr_tmp) | ((uint64_t)__builtin_bswap32((uint32_t)(sr_tmp >> 32)) << 32)); ");
+            AppendDestReg(op0, out);
+            out.append(" = sr_res; }");
+            return;
+        }
+        case Opcode::UcvtfScalar: {
+            // UCVTF Sd, Sn (SIMD scalar, integer): convert the raw unsigned
+            // integer in the low bits of Vn to an FP value in Vd.
+            const ir::TypeId dtid = i->type().id;
+            const u64 rd = RegIndex(op0);
+            const u64 rn = RegIndex(op1);
+            if (dtid == ir::TypeId::F64) {
+                out.append("sr_v_set_d(&ctx->v["); AppendDec(out, rd);
+                out.append("], (double)(uint64_t)(ctx->v["); AppendDec(out, rn);
+                out.append("].low)); ctx->v["); AppendDec(out, rd);
+                out.append("].high = 0;");
+            } else {
+                out.append("sr_v_set_s(&ctx->v["); AppendDec(out, rd);
+                out.append("], (float)(uint32_t)(ctx->v["); AppendDec(out, rn);
+                out.append("].low)); ctx->v["); AppendDec(out, rd);
+                out.append("].low &= 0xFFFFFFFFULL; ctx->v["); AppendDec(out, rd);
+                out.append("].high = 0;");
+            }
+            return;
+        }
         case Opcode::Convert: {
             // RC-FP-002/003: operands {dst register constant, src}. Instruction
             // type is the destination type: S32/S64 for FCVTZS, F32/F64 for
@@ -1428,12 +1635,30 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
                     out.append(");");
                     return;
                 }
-                // SCVTF Sd/Dd, Wn/Xn: matching float kind and signed cast.
+                // SCVTF/UCVTF Sd/Dd, Wn/Xn: matching float kind and cast.
+                // With a third operand (#fbits) this is the fixed-point form:
+                // result = (float|double)src * 2^-fbits (power-of-two scale is
+                // exact, so the only rounding is the integer->FP conversion).
                 const bool to_d = dtid == ir::TypeId::F64;
+                const bool src_signed = src_tid == ir::TypeId::S32 ||
+                                        src_tid == ir::TypeId::S64;
+                const bool is_fixed = ops.size() >= 3;
+                u64 fbits = 0;
+                if (is_fixed) {
+                    if (auto* fc = dynamic_cast<const ir::Constant*>(ops[2]))
+                        fbits = fc->value();
+                }
                 out.append(to_d ? "sr_v_set_d(&ctx->v[" : "sr_v_set_s(&ctx->v[");
                 AppendDec(out, dst_idx);
-                out.append(to_d ? "], (double)" : "], (float)");
-                SignedIntStringify(op1, out);
+                if (is_fixed) out.append(to_d ? "], (double)(" : "], (float)(");
+                else out.append(to_d ? "], (double)" : "], (float)");
+                if (src_signed) SignedIntStringify(op1, out);
+                else UnsignedIntStringify(op1, out);
+                if (is_fixed) {
+                    out.append(to_d ? ") * 0x1.0p-" : ") * 0x1.0p-");
+                    out.append(std::to_string(fbits));
+                    if (!to_d) out.push_back('f');
+                }
                 out.append(");");
                 return;
             }
@@ -1445,11 +1670,71 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
             // cast (guaranteed in range) truncates toward zero. The whole
             // expression is integer-typed and widened to uint64 for ctx->x[]
             // storage (well-defined).
-            const bool src_d =
+            const bool src_d_actual =
                 op1 && op1->type().id == ir::TypeId::F64;
-            const bool is64 = dtid == ir::TypeId::S64;
+            // FCVTZS/FCVTZU (scalar, fixed-point): the third operand is
+            // #fbits. Scale the source by 2^fbits as a double; the clamp
+            // below then saturates the scaled value to the destination type.
+            std::string fixed_src;
+            if (ops.size() >= 3) {
+                u64 fbits = 0;
+                if (auto* fc = dynamic_cast<const ir::Constant*>(ops[2]))
+                    fbits = fc->value();
+                fixed_src.append("((double)(");
+                FpStringify(op1, fixed_src, src_d_actual);
+                fixed_src.append(") * 0x1.0p");
+                fixed_src.append(std::to_string(fbits));
+                fixed_src.append(")");
+            }
+            const bool src_d = src_d_actual || !fixed_src.empty();
+            auto EmitSrcFp = [&]() {
+                if (!fixed_src.empty()) { out.append(fixed_src); return; }
+                const ir::Value* sv = op1;
+                const bool sd = src_d;
+                FpStringify(sv, out, sd);
+            };
+            const bool is_unsigned =
+                dtid == ir::TypeId::U64 || dtid == ir::TypeId::U32;
+            const bool is64 =
+                dtid == ir::TypeId::S64 || dtid == ir::TypeId::U64;
             out.append("ctx->x["); AppendDec(out, dst_idx);
             out.append("] = (uint64_t)(");
+            if (is_unsigned) {
+                const char* zero = src_d ? "0.0" : "0.0f";
+                if (is64) {
+                    const char* hi = src_d ? "0x1.0p64"
+                                           : "18446744073709551616.0f";
+                    out.append("isnan(");
+                    EmitSrcFp();
+                    out.append(") ? (uint64_t)0 : (");
+                    EmitSrcFp();
+                    out.append(" <= "); out.append(zero);
+                    out.append(" ? (uint64_t)0 : (");
+                    EmitSrcFp();
+                    out.append(" >= "); out.append(hi);
+                    out.append(" ? (uint64_t)18446744073709551615ULL : "
+                               "(uint64_t)");
+                    EmitSrcFp();
+                    out.append("))");
+                } else {
+                    const char* hi = src_d ? "4294967296.0"
+                                           : "4294967296.0f";
+                    out.append("isnan(");
+                    EmitSrcFp();
+                    out.append(") ? (uint64_t)0 : (");
+                    EmitSrcFp();
+                    out.append(" <= "); out.append(zero);
+                    out.append(" ? (uint64_t)0 : (");
+                    EmitSrcFp();
+                    out.append(" >= "); out.append(hi);
+                    out.append(" ? (uint64_t)4294967295ULL : "
+                               "(uint64_t)(uint32_t)");
+                    EmitSrcFp();
+                    out.append("))");
+                }
+                out.append(");");
+                return;
+            }
             if (is64) {
                 // 2^63 is exactly representable as double (and f32). For a
                 // double source the C11 hex float literal 0x1.0p63 is emitted
@@ -1460,20 +1745,20 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
                 const char* lo = src_d ? "-0x1.0p63"
                                        : "-9223372036854775808.0";
                 out.append("isnan(");
-                FpStringify(op1, out, src_d);
+                EmitSrcFp();
                 out.append(") ? (int64_t)0 : (");
-                FpStringify(op1, out, src_d);
+                EmitSrcFp();
                 out.append(" >= ");
                 out.append(hi);
                 out.append(" ? (int64_t)"
                            "9223372036854775807LL : (");
-                FpStringify(op1, out, src_d);
+                EmitSrcFp();
                 out.append(" <= ");
                 out.append(lo);
                 out.append(" ? "
                            "(-9223372036854775807LL - 1) : "
                            "(int64_t)");
-                FpStringify(op1, out, src_d);
+                EmitSrcFp();
                 out.append("))");
             } else {
                 // 2^31 = 2147483648.0 is exactly representable; any source
@@ -1482,18 +1767,18 @@ void LowerInstruction(const ir::Instruction* i, std::string& out) {
                 // implementation-defined narrowing is ever produced.
                 const char* lit = src_d ? "2147483648.0" : "2147483648.0f";
                 out.append("isnan(");
-                FpStringify(op1, out, src_d);
+                EmitSrcFp();
                 out.append(") ? 0 : (");
-                FpStringify(op1, out, src_d);
+                EmitSrcFp();
                 out.append(" >= ");
                 out.append(lit);
                 out.append(" ? 2147483647 : (");
-                FpStringify(op1, out, src_d);
+                EmitSrcFp();
                 out.append(" <= -");
                 out.append(lit);
                 out.append(" ? (-2147483647 - 1) : "
                            "(int32_t)");
-                FpStringify(op1, out, src_d);
+                EmitSrcFp();
                 out.append("))");
             }
             out.append(");");

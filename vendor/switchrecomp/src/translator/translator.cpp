@@ -5,8 +5,10 @@
 
 #include "switchrecomp/ir/ir.h"
 
+#include <cstdio>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace sr::translator {
@@ -72,6 +74,7 @@ struct ConstantCache {
     Constant* regs[32] = {};       // lazily populated, index = register number
     Constant* fregs[32] = {};      // RC-FP-001: FP register s0..s31
     Constant* dregs[32] = {};      // RC-FP-003: FP register d0..d31
+    Constant* hregs[32] = {};      // 16-bit scalar H0..H31 view
     Constant* vregs[32] = {};      // SIMD stage 2: Vd vector (F32x4)
     Constant* small_imm[16] = {};  // cache immediates 0..15
     Constant* sp_const = nullptr;
@@ -114,6 +117,15 @@ struct ConstantCache {
         if (reg < 32 && dregs[reg]) return dregs[reg];
         Constant* c = builder->CreateConstant(static_cast<u64>(reg), Type::F64());
         if (reg < 32) dregs[reg] = c;
+        return c;
+    }
+
+    // 16-bit scalar FP/vector register operand: typed H16 so codegen renders
+    // the LDR/STR H halfword access form.
+    Constant* HReg(u32 reg) {
+        if (reg < 32 && hregs[reg]) return hregs[reg];
+        Constant* c = builder->CreateConstant(static_cast<u64>(reg), Type::H16());
+        if (reg < 32) hregs[reg] = c;
         return c;
     }
 
@@ -596,6 +608,36 @@ bool DecodeFmovReg(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBloc
     return true;
 }
 
+bool DecodeFmovToGpr(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                     BasicBlock* bb) {
+    // FMOV Wd, Sn (0x1E260000) / FMOV Xd, Dn (0x9E660000): bitwise move
+    // from an FP register to a GPR (zero-extending into Xd).
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    if (rd == 31u) return true;  // WZR/XZR destination: no observable effect
+    Value* src = sf ? static_cast<Value*>(cache.DReg(rn))
+                    : static_cast<Value*>(cache.FReg(rn));
+    bb->Append(cache.builder->CreateMov(cache.Reg(rd), src));
+    return true;
+}
+
+bool DecodeFmovFromGpr(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                       BasicBlock* bb) {
+    // FMOV Sd, Wn (0x1E270000) / FMOV Dd, Xn (0x9E670000): bitwise move from
+    // a GPR into an FP register (zeroing the unused upper bits).
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    Value* dst = sf ? static_cast<Value*>(cache.DReg(rd))
+                    : static_cast<Value*>(cache.FReg(rd));
+    Value* src = rn == 31u
+        ? static_cast<Value*>(cache.builder->CreateConstant(0u, Type::U32()))
+        : static_cast<Value*>(cache.Reg(rn));
+    bb->Append(cache.builder->CreateMov(dst, src));
+    return true;
+}
+
 bool DecodeFaddS(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* bb) {
     // FADD Sd, Sn, Sm -> Add F32 with explicit {dst, src1, src2} operands.
     u32 rm = ExtractBits(word, 20, 16);
@@ -699,6 +741,17 @@ bool DecodeFdivD(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock*
     return true;
 }
 
+bool DecodeFdivS(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* bb) {
+    // FDIV Sd, Sn, Sm -> Div F32.
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Div, Type::F32(),
+        {cache.FReg(rd), cache.FReg(rn), cache.FReg(rm)}));
+    return true;
+}
+
 bool DecodeLdrD(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* bb) {
     // LDR Dt, [Xn, #imm]: canonical single-instruction form (offset 0);
     // access size is 8 bytes. imm12 (bits 21:10) scales by 8; ignored here,
@@ -747,7 +800,7 @@ bool DecodeFcvtzs(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock
     u32 sf = ExtractBits(word, 31, 31);
     u32 rn = ExtractBits(word, 9, 5);
     u32 rd = ExtractBits(word, 4, 0);
-    const bool isd = ExtractBits(word, 16, 16) != 0u;
+    const bool isd = ExtractBits(word, 22, 22) != 0u;
     Type dst = sf ? Type::S64() : Type::S32();
     // Evaluate the destination register constant first (braced-init-list
     // order is left-to-right) so its id precedes the source: the existing
@@ -760,6 +813,91 @@ bool DecodeFcvtzs(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock
     return true;
 }
 
+bool DecodeFcvtzu(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* bb) {
+    // FCVTZU Wd/Xd, Sn/Dn: Convert F32/F64 -> U32/U64; sf (bit31) is the
+    // destination width, bit16 selects a double source.
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    const bool isd = ExtractBits(word, 22, 22) != 0u;
+    Type dst = sf ? Type::U64() : Type::U32();
+    Constant* dst_c = cache.Reg(rd);
+    Value* src = isd ? static_cast<Value*>(cache.DReg(rn))
+                     : static_cast<Value*>(cache.FReg(rn));
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Convert, dst, {dst_c, src}));
+    return true;
+}
+
+bool DecodeFcvtFixed(u32 word, bool is_unsigned, ConstantCache& cache,
+                     BasicBlock* bb) {
+    // FCVTZS/FCVTZU Wd/Xd, Sn/Dn, #fbits: scalar fixed-point conversion.
+    // Result = saturating_trunc(value * 2^fbits). immh:immb (bits 15:10)
+    // encodes 64 - fbits (fbits = 1..64). Bit22 selects a double source.
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    const bool isd = ExtractBits(word, 22, 22) != 0u;
+    const u32 fbits = 64u - ExtractBits(word, 15, 10);
+    Type dst = sf ? (is_unsigned ? Type::U64() : Type::S64())
+                  : (is_unsigned ? Type::U32() : Type::S32());
+    Constant* dst_c = cache.Reg(rd);
+    Value* src = isd ? static_cast<Value*>(cache.DReg(rn))
+                     : static_cast<Value*>(cache.FReg(rn));
+    Value* fb = cache.builder->CreateConstant(fbits, Type::U32());
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Convert, dst, {dst_c, src, fb}));
+    return true;
+}
+
+bool DecodeFcvtzsFixed(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                       BasicBlock* bb) {
+    return DecodeFcvtFixed(word, false, cache, bb);
+}
+
+bool DecodeFcvtzuFixed(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                       BasicBlock* bb) {
+    return DecodeFcvtFixed(word, true, cache, bb);
+}
+
+bool DecodeScvtfFixed(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                      BasicBlock* bb) {
+    // SCVTF Sd/Dd, Wn/Xn, #fbits: signed fixed-point to float, value * 2^-fbits.
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    const bool isd = ExtractBits(word, 22, 22) != 0u;
+    const u32 fbits = 64u - ExtractBits(word, 15, 10);
+    Value* src = cache.builder->CreateConstant(
+        static_cast<u64>(rn), sf ? Type::S64() : Type::S32());
+    Value* dst_reg = isd ? static_cast<Value*>(cache.DReg(rd))
+                         : static_cast<Value*>(cache.FReg(rd));
+    Value* fb = cache.builder->CreateConstant(fbits, Type::U32());
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Convert, isd ? Type::F64() : Type::F32(),
+        {dst_reg, src, fb}));
+    return true;
+}
+
+bool DecodeUcvtfFixed(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                      BasicBlock* bb) {
+    // UCVTF Sd/Dd, Wn/Xn, #fbits: unsigned fixed-point to float.
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    const bool isd = ExtractBits(word, 22, 22) != 0u;
+    const u32 fbits = 64u - ExtractBits(word, 15, 10);
+    Value* src = cache.builder->CreateConstant(
+        static_cast<u64>(rn), sf ? Type::U64() : Type::U32());
+    Value* dst_reg = isd ? static_cast<Value*>(cache.DReg(rd))
+                         : static_cast<Value*>(cache.FReg(rd));
+    Value* fb = cache.builder->CreateConstant(fbits, Type::U32());
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Convert, isd ? Type::F64() : Type::F32(),
+        {dst_reg, src, fb}));
+    return true;
+}
+
 bool DecodeScvtf(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* bb) {
     // SCVTF Sd/Dd, Wn/Xn: Convert S32/S64 -> F32/F64; sf (bit31) is the
     // source width, bit16 selects a double destination. The source register
@@ -768,7 +906,7 @@ bool DecodeScvtf(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock*
     u32 sf = ExtractBits(word, 31, 31);
     u32 rn = ExtractBits(word, 9, 5);
     u32 rd = ExtractBits(word, 4, 0);
-    const bool isd = ExtractBits(word, 16, 16) != 0u;
+    const bool isd = ExtractBits(word, 22, 22) != 0u;
     Value* src = cache.builder->CreateConstant(
         static_cast<u64>(rn), sf ? Type::S64() : Type::S32());
     Value* dst_reg = isd ? static_cast<Value*>(cache.DReg(rd))
@@ -776,6 +914,35 @@ bool DecodeScvtf(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock*
     bb->Append(cache.builder->CreateInstruction(
         Opcode::Convert, isd ? Type::F64() : Type::F32(),
         {dst_reg, src}));
+    return true;
+}
+
+bool DecodeUcvtf(u32 word, u64 /*guest_addr*/, ConstantCache& cache, BasicBlock* bb) {
+    // UCVTF Sd/Dd, Wn/Xn: Convert U32/U64 -> F32/F64; sf (bit31) is the
+    // source width, bit16 selects a double destination.
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    const bool isd = ExtractBits(word, 22, 22) != 0u;
+    Value* src = cache.builder->CreateConstant(
+        static_cast<u64>(rn), sf ? Type::U64() : Type::U32());
+    Value* dst_reg = isd ? static_cast<Value*>(cache.DReg(rd))
+                         : static_cast<Value*>(cache.FReg(rd));
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Convert, isd ? Type::F64() : Type::F32(),
+        {dst_reg, src}));
+    return true;
+}
+
+bool DecodeUcvtfScalar(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                       BasicBlock* bb) {
+    // UCVTF Sd, Sn (SIMD scalar, integer): convert the unsigned 32-bit
+    // integer in the low bits of Vn to a single-precision float in Vd.
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::UcvtfScalar, Type::F32(),
+        {cache.FReg(rd), cache.FReg(rn)}));
     return true;
 }
 
@@ -925,6 +1092,68 @@ bool DecodeMovi4S(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
     return true;
 }
 
+bool DecodeMoviImm(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                   BasicBlock* bb) {
+    // MOVI (vector) modified immediate, cmode != 1111 (the FP immediate
+    // form is handled by DecodeMovi4S above). Fields: Q bit30, op bit29,
+    // cmode bits15:12, imm8 = abc:defgh (bits18:16 and 9:5).
+    u32 rd = ExtractBits(word, 4, 0);
+    u32 q = ExtractBits(word, 30, 30);
+    u32 op = ExtractBits(word, 29, 29);
+    u32 cmode = ExtractBits(word, 15, 12);
+    u32 imm8 = (ExtractBits(word, 18, 16) << 5) | ExtractBits(word, 9, 5);
+    u64 imm64 = 0;
+    switch (cmode >> 1) {
+        case 0: case 1: case 2: case 3: {
+            // 32-bit element, LSL #(8 * (cmode >> 1)); 2x per 64-bit half.
+            u32 imm32 = imm8 << (8u * (cmode >> 1));
+            imm64 = static_cast<u64>(imm32) |
+                    (static_cast<u64>(imm32) << 32);
+            break;
+        }
+        case 4: case 5: {
+            // 16-bit element, LSL #0 (cmode 100x) or #8 (cmode 101x).
+            u32 imm16 = imm8 << (((cmode >> 1) & 1u) ? 8u : 0u);
+            imm64 = static_cast<u64>(imm16) |
+                    (static_cast<u64>(imm16) << 16) |
+                    (static_cast<u64>(imm16) << 32) |
+                    (static_cast<u64>(imm16) << 48);
+            break;
+        }
+        case 6: {
+            // 32-bit MSL: cmode 1100 -> MSL #8, 1101 -> MSL #16.
+            u32 shift = (cmode & 1u) ? 16u : 8u;
+            u32 imm32 = (imm8 << shift) | ((1u << shift) - 1u);
+            imm64 = static_cast<u64>(imm32) |
+                    (static_cast<u64>(imm32) << 32);
+            break;
+        }
+        case 7: {
+            if (cmode != 0xEu) return false; // cmode 1111 is FP immediate
+            if (op == 0u) {
+                // 8-bit element: replicate imm8 to all 8 bytes.
+                u64 b = imm8;
+                imm64 = b | (b << 8) | (b << 16) | (b << 24) |
+                        (b << 32) | (b << 40) | (b << 48) | (b << 56);
+            } else {
+                // 64-bit: each bit of imm8 expands to a 0x00/0xFF byte
+                // (e.g. imm8=0x0F -> 0x00000000FFFFFFFF).
+                for (u32 i = 0; i < 8; ++i) {
+                    if (imm8 & (1u << i))
+                        imm64 |= 0xFFULL << (8u * i);
+                }
+            }
+            break;
+        }
+    }
+    u64 hi = q ? imm64 : 0;
+    Constant* dst_c = cache.VReg(rd, LaneKind::F32x4);
+    Value* src = cache.builder->CreateConstant(
+        imm64, hi, Type::V128(LaneKind::F32x4));
+    bb->Append(cache.builder->CreateMov(dst_c, src));
+    return true;
+}
+
 bool DecodeFdup4S(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
                   BasicBlock* bb) {
     // FDUP Vd.4S, Sn: Sn index in bits7:5 (scalar view), Vd in bits4:0.
@@ -972,6 +1201,116 @@ bool DecodeFadd4S(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
     Value* rm_v = cache.VReg(rm, LaneKind::F32x4);
     bb->Append(cache.builder->CreateInstruction(
         Opcode::Add, Type::V128(LaneKind::F32x4), {dst_c, rn_v, rm_v}));
+    return true;
+}
+
+bool DecodeDupGpr(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                  BasicBlock* bb) {
+    // DUP Vd.<T>, Wn: Q bit30, imm5 bits20:16 selects element size
+    // (00001=B, 00010=H, 00100=S, 01000=D), Rn bits9:5, Rd bits4:0.
+    u32 rd = ExtractBits(word, 4, 0);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 q = ExtractBits(word, 30, 30);
+    u32 imm5 = ExtractBits(word, 20, 16);
+    u32 esize = 0;
+    switch (imm5) {
+        case 0x01u: esize = 8; break;
+        case 0x02u: esize = 16; break;
+        case 0x04u: esize = 32; break;
+        case 0x08u: esize = 64; break;
+        default: return false;
+    }
+    Value* src = rn == 31u
+        ? static_cast<Value*>(cache.builder->CreateConstant(0u, Type::U32()))
+        : static_cast<Value*>(cache.Reg(rn));
+    Constant* dst_c = cache.VReg(rd, LaneKind::F32x4);
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::DupGpr, Type::V128(LaneKind::F32x4),
+        {dst_c, src, cache.Imm(esize), cache.Imm(q)}));
+    return true;
+}
+
+bool DecodeNegVec(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                  BasicBlock* bb) {
+    // NEG (vector) Vd.<T>, Vn.<T>: Q bit30, size bits23:22, Rn bits9:5,
+    // Rd bits4:0.
+    u32 rd = ExtractBits(word, 4, 0);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 q = ExtractBits(word, 30, 30);
+    u32 size = ExtractBits(word, 23, 22);
+    u32 esize = 8u << size;
+    Constant* dst_c = cache.VReg(rd, LaneKind::F32x4);
+    Value* src = cache.VReg(rn, LaneKind::F32x4);
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Neg, Type::V128(LaneKind::F32x4),
+        {dst_c, src, cache.Imm(esize), cache.Imm(q)}));
+    return true;
+}
+
+bool DecodeUshlVec(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                   BasicBlock* bb) {
+    // USHL (vector) Vd.<T>, Vn.<T>, Vm.<T>: Q bit30, size bits23:22,
+    // Rm bits20:16, Rn bits9:5, Rd bits4:0.
+    u32 rd = ExtractBits(word, 4, 0);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 q = ExtractBits(word, 30, 30);
+    u32 size = ExtractBits(word, 23, 22);
+    u32 esize = 8u << size;
+    Constant* dst_c = cache.VReg(rd, LaneKind::F32x4);
+    Value* vn = cache.VReg(rn, LaneKind::F32x4);
+    Value* vm = cache.VReg(rm, LaneKind::F32x4);
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Ushl, Type::V128(LaneKind::F32x4),
+        {dst_c, vn, vm, cache.Imm(esize), cache.Imm(q)}));
+    return true;
+}
+
+bool DecodeAndVec(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                  BasicBlock* bb) {
+    // AND (vector) Vd, Vn, Vm: Q bit30, Rm bits20:16, Rn bits9:5, Rd bits4:0.
+    u32 rd = ExtractBits(word, 4, 0);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 q = ExtractBits(word, 30, 30);
+    Constant* dst_c = cache.VReg(rd, LaneKind::F32x4);
+    Value* vn = cache.VReg(rn, LaneKind::F32x4);
+    Value* vm = cache.VReg(rm, LaneKind::F32x4);
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::And, Type::V128(LaneKind::F32x4),
+        {dst_c, vn, vm, cache.Imm(q)}));
+    return true;
+}
+
+bool DecodeOrrVec(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                  BasicBlock* bb) {
+    // ORR (vector) Vd, Vn, Vm: Q bit30, Rm bits20:16, Rn bits9:5, Rd bits4:0.
+    u32 rd = ExtractBits(word, 4, 0);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 q = ExtractBits(word, 30, 30);
+    Constant* dst_c = cache.VReg(rd, LaneKind::F32x4);
+    Value* vn = cache.VReg(rn, LaneKind::F32x4);
+    Value* vm = cache.VReg(rm, LaneKind::F32x4);
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Or, Type::V128(LaneKind::F32x4),
+        {dst_c, vn, vm, cache.Imm(q)}));
+    return true;
+}
+
+bool DecodeEorVec(u32 word, u64 /*guest_addr*/, ConstantCache& cache,
+                  BasicBlock* bb) {
+    // EOR (vector) Vd, Vn, Vm: Q bit30, Rm bits20:16, Rn bits9:5, Rd bits4:0.
+    u32 rd = ExtractBits(word, 4, 0);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 q = ExtractBits(word, 30, 30);
+    Constant* dst_c = cache.VReg(rd, LaneKind::F32x4);
+    Value* vn = cache.VReg(rn, LaneKind::F32x4);
+    Value* vm = cache.VReg(rm, LaneKind::F32x4);
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Xor, Type::V128(LaneKind::F32x4),
+        {dst_c, vn, vm, cache.Imm(q)}));
     return true;
 }
 
@@ -1094,7 +1433,6 @@ bool DecodeLogicalRegG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
     u32 imm6 = ExtractBits(word, 15, 10);
     u32 rn = ExtractBits(word, 9, 5);
     u32 rd = ExtractBits(word, 4, 0);
-    if (shift == 3) return false;
     Type wty = sf ? Type::U64() : Type::U32();
     Constant* lhs = IReg(cache, rn, false);
     Constant* rhs = IReg(cache, rm, false);
@@ -1289,6 +1627,32 @@ bool DecodeBitfieldG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
     return true;
 }
 
+bool DecodeExtrG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 rm = ExtractBits(word, 20, 16);
+    u32 lsb = ExtractBits(word, 15, 10);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    u32 width = sf ? 64u : 32u;
+    lsb &= (width - 1u);
+    Type wty = sf ? Type::U64() : Type::U32();
+    Constant* src_n = IReg(cache, rn, false);
+    Constant* src_m = IReg(cache, rm, false);
+    Constant* dst = IReg(cache, rd, false);
+    if (lsb == 0) {
+        bb->Append(cache.builder->CreateInstruction(Opcode::Mov, wty, {dst, src_m}));
+        return true;
+    }
+    Constant* scratch = cache.Scratch();
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Shr, wty, {scratch, src_m, LitConst(cache, lsb)}));
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Shl, wty, {dst, src_n, LitConst(cache, width - lsb)}));
+    bb->Append(cache.builder->CreateInstruction(
+        Opcode::Or, wty, {dst, dst, scratch}));
+    return true;
+}
+
 bool DecodeCondSelectG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
     u32 sf = ExtractBits(word, 31, 31);
     u32 op = ExtractBits(word, 30, 30);
@@ -1404,12 +1768,32 @@ bool DecodeClzG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
     return true;
 }
 
-bool DecodeCcmpG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
-    // CCMP/CCMN (register): conditional compare sets NZCV from Rn op Rm
-    // when cond holds, else from the 4-bit immediate nzcv.
+bool DecodeRevG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    // REV / REV16 / REV32 (data-processing, one source).
+    u32 sf = ExtractBits(word, 31, 31);
+    u32 opc = ExtractBits(word, 15, 10);
+    u32 rn = ExtractBits(word, 9, 5);
+    u32 rd = ExtractBits(word, 4, 0);
+    Type wty = sf ? Type::U64() : Type::U32();
+    Opcode op;
+    if (opc == 1u) {
+        op = Opcode::Rev16;
+    } else if (opc == 2u) {
+        op = sf ? Opcode::Rev32 : Opcode::Rev;
+    } else if (opc == 3u && sf) {
+        op = Opcode::Rev;
+    } else {
+        return false;
+    }
+    bb->Append(cache.builder->CreateInstruction(
+        op, wty, {IReg(cache, rd, false), IReg(cache, rn, false)}));
+    return true;
+}
+
+bool DecodeCcmpCommon(u32 word, ConstantCache& cache, BasicBlock* bb,
+                      Value* rhs) {
     u32 sf = ExtractBits(word, 31, 31);
     u32 op = ExtractBits(word, 30, 30);
-    u32 rm = ExtractBits(word, 20, 16);
     u32 cond = ExtractBits(word, 15, 12);
     u32 nzcv = ExtractBits(word, 3, 0);
     u32 rn = ExtractBits(word, 9, 5);
@@ -1417,9 +1801,23 @@ bool DecodeCcmpG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
     u32 kind = op ? 0u : 1u;  // bit30=1 CCMP subtract, 0 CCMN add
     bb->Append(cache.builder->CreateInstruction(
         Opcode::Ccmp, wty,
-        {IReg(cache, rn, false), IReg(cache, rm, false),
+        {IReg(cache, rn, false), rhs,
          LitConst(cache, nzcv), LitConst(cache, cond), LitConst(cache, kind)}));
     return true;
+}
+
+bool DecodeCcmpG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    // CCMP/CCMN (register): conditional compare sets NZCV from Rn op Rm
+    // when cond holds, else from the 4-bit immediate nzcv.
+    u32 rm = ExtractBits(word, 20, 16);
+    return DecodeCcmpCommon(word, cache, bb, IReg(cache, rm, false));
+}
+
+bool DecodeCcmpImmG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
+    // CCMP/CCMN (immediate): same as register form with a 5-bit unsigned
+    // immediate in place of Rm.
+    u32 imm5 = ExtractBits(word, 20, 16);
+    return DecodeCcmpCommon(word, cache, bb, LitConst(cache, imm5));
 }
 
 bool DecodeLoadStoreUnsignedG(u32 word, u64, ConstantCache& cache, BasicBlock* bb) {
@@ -1435,6 +1833,39 @@ bool DecodeLoadStoreUnsignedG(u32 word, u64, ConstantCache& cache, BasicBlock* b
     }
     Constant* base = IReg(cache, rn, true);
     if (V) {
+        if (size == 0u && (opc == 2u || opc == 3u)) {  // 128-bit Q
+            Constant* off = LitConst(cache, static_cast<u64>(imm12) * 16u);
+            Constant* vreg = cache.VReg(rt, LaneKind::F32x4);
+            Type vty = Type::V128(LaneKind::F32x4);
+            if (opc == 2u) {
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Store, vty,
+                    {base, vreg, off, LitConst(cache, 0), LitConst(cache, 0)}));
+            } else {
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Load, vty,
+                    {vreg, base, off, LitConst(cache, 0), LitConst(cache, 0),
+                     LitConst(cache, 16), LitConst(cache, 0), LitConst(cache, 0)}));
+            }
+            return true;
+        }
+        if (size == 1u) {  // 16-bit scalar H load/store
+            Constant* hoff = LitConst(cache, static_cast<u64>(imm12) * 2u);
+            if (opc == 0u) {
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Store, Type::H16(),
+                    {base, cache.HReg(rt), hoff, LitConst(cache, 0), LitConst(cache, 0)}));
+                return true;
+            }
+            if (opc == 1u) {
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Load, Type::H16(),
+                    {cache.HReg(rt), base, hoff, LitConst(cache, 0), LitConst(cache, 0),
+                     LitConst(cache, 2), LitConst(cache, 0), LitConst(cache, 0)}));
+                return true;
+            }
+            return false;
+        }
         u32 access = 0;
         bool isf64 = false;
         if (size == 2) { access = 4; isf64 = false; }
@@ -1483,6 +1914,38 @@ bool DecodeLoadStoreUnscaledG(u32 word, u64, ConstantCache& cache, BasicBlock* b
     bool pre = mode == 3;
     Constant* addr_off = post ? LitConst(cache, 0) : SConst(cache, offset);
     if (V) {
+        if (size == 0u && (opc == 2u || opc == 3u)) {  // 128-bit Q
+            Constant* vreg = cache.VReg(rt, LaneKind::F32x4);
+            Type vty = Type::V128(LaneKind::F32x4);
+            if (opc == 2u) {
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Store, vty,
+                    {base, vreg, addr_off, LitConst(cache, 0), LitConst(cache, 0)}));
+            } else {
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Load, vty,
+                    {vreg, base, addr_off, LitConst(cache, 0), LitConst(cache, 0),
+                     LitConst(cache, 16), LitConst(cache, 0), LitConst(cache, 0)}));
+            }
+            if (pre || post) EmitWriteback(cache, bb, base, offset);
+            return true;
+        }
+        if (size == 1u) {  // 16-bit scalar H load/store
+            if (opc == 0u) {
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Store, Type::H16(),
+                    {base, cache.HReg(rt), addr_off, LitConst(cache, 0), LitConst(cache, 0)}));
+            } else if (opc == 1u) {
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Load, Type::H16(),
+                    {cache.HReg(rt), base, addr_off, LitConst(cache, 0), LitConst(cache, 0),
+                     LitConst(cache, 2), LitConst(cache, 0), LitConst(cache, 0)}));
+            } else {
+                return false;
+            }
+            if (pre || post) EmitWriteback(cache, bb, base, offset);
+            return true;
+        }
         u32 access = 0;
         bool isf64 = false;
         if (size == 2) { access = 4; isf64 = false; }
@@ -1533,6 +1996,37 @@ bool DecodeLoadStoreRegOffsetG(u32 word, u64, ConstantCache& cache, BasicBlock* 
     Constant* shift_c = LitConst(cache, shift);
     Constant* ext_c = LitConst(cache, ext);
     if (V) {
+        if (size == 0u && (opc == 2u || opc == 3u)) {  // 128-bit Q
+            Constant* shift_c = LitConst(cache, S ? 4u : 0u);
+            Constant* vreg = cache.VReg(rt, LaneKind::F32x4);
+            Type vty = Type::V128(LaneKind::F32x4);
+            if (opc == 2u) {
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Store, vty,
+                    {base, vreg, idx, shift_c, ext_c}));
+            } else {
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Load, vty,
+                    {vreg, base, idx, shift_c, ext_c, LitConst(cache, 16),
+                     LitConst(cache, 0), LitConst(cache, 0)}));
+            }
+            return true;
+        }
+        if (size == 1u) {  // 16-bit scalar H load/store
+            if (opc == 0u) {
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Store, Type::H16(),
+                    {base, cache.HReg(rt), idx, shift_c, ext_c}));
+            } else if (opc == 1u) {
+                bb->Append(cache.builder->CreateInstruction(
+                    Opcode::Load, Type::H16(),
+                    {cache.HReg(rt), base, idx, shift_c, ext_c,
+                     LitConst(cache, 2), LitConst(cache, 0), LitConst(cache, 0)}));
+            } else {
+                return false;
+            }
+            return true;
+        }
         u32 access = 0;
         bool isf64 = false;
         if (size == 2) { access = 4; isf64 = false; }
@@ -1935,14 +2429,20 @@ const DecodeEntry kDecodeTable[] = {
     {0x7FE0FC00u, 0x1AC02800u, Opcode::Sar,        DecodeVarShiftG},
     {0x7FFFFC00u, 0x5AC00000u, Opcode::Rbit,       DecodeRbitG},
     {0x7FFFFC00u, 0x5AC01000u, Opcode::Clz,        DecodeClzG},
+    {0x7FFFFC00u, 0x5AC00400u, Opcode::Rev16,      DecodeRevG},
+    {0x7FFFFC00u, 0x5AC00800u, Opcode::Rev,        DecodeRevG},
+    {0xFFFFFC00u, 0xDAC00C00u, Opcode::Rev,        DecodeRevG},
     {0x7FE00C10u, 0x7A400000u, Opcode::Compare,    DecodeCcmpG},
     {0x7FE00C10u, 0x3A400000u, Opcode::Compare,    DecodeCcmpG},
+    {0x7FE00C10u, 0x7A400800u, Opcode::Compare,    DecodeCcmpImmG},
+    {0x7FE00C10u, 0x3A400800u, Opcode::Compare,    DecodeCcmpImmG},
     {0x7FE0FC00u, 0x1AC00800u, Opcode::Div,        DecodeDivG},
     {0x7FE0FC00u, 0x1AC00C00u, Opcode::Div,        DecodeDivG},
     {0x3FE00800u, 0x1A800000u, Opcode::Select,     DecodeCondSelectG},
     {0x1F800000u, 0x11000000u, Opcode::Add,        DecodeAddSubImmG},
     {0x1F800000u, 0x12000000u, Opcode::And,        DecodeLogicalImmG},
     {0x1F800000u, 0x12800000u, Opcode::Mov,        DecodeMoveWideG},
+    {0x7FA00000u, 0x13800000u, Opcode::Shl,        DecodeExtrG},
     {0x1F800000u, 0x13000000u, Opcode::Shl,        DecodeBitfieldG},
     {0x1F200000u, 0x0B000000u, Opcode::Add,        DecodeAddSubRegG},
     {0x1F000000u, 0x0A000000u, Opcode::And,        DecodeLogicalRegG},
@@ -1972,6 +2472,11 @@ const DecodeEntry kDecodeTable[] = {
     {0xFFFFFC1Fu, 0x1E204000u, Opcode::Mov,        DecodeFmovReg},
     // RC-FP-003: FMOV register D (ftype bits23:22=01).
     {0xFFFFFC1Fu, 0x1E604000u, Opcode::Mov,        DecodeFmovRegD},
+    // FMOV between GPR and FP registers (bitwise transfers).
+    {0xFFFFFC00u, 0x1E260000u, Opcode::Mov,        DecodeFmovToGpr},
+    {0xFFFFFC00u, 0x9E660000u, Opcode::Mov,        DecodeFmovToGpr},
+    {0xFFFFFC00u, 0x1E270000u, Opcode::Mov,        DecodeFmovFromGpr},
+    {0xFFFFFC00u, 0x9E670000u, Opcode::Mov,        DecodeFmovFromGpr},
     // RC-FP-004: FNEG/FABS S and D (1-source family, mask 0xFFFFFC00).
     {0xFFFFFC00u, 0x1E20C000u, Opcode::Abs,        DecodeFAbs},
     {0xFFFFFC00u, 0x1E60C000u, Opcode::Abs,        DecodeFAbs},
@@ -2004,6 +2509,7 @@ const DecodeEntry kDecodeTable[] = {
     {0xFFE0FC00u, 0x1E202800u, Opcode::Add,        DecodeFaddS},
     {0xFFE0FC00u, 0x1E203800u, Opcode::Sub,        DecodeFsubS},
     {0xFFE0FC00u, 0x1E200800u, Opcode::Mul,        DecodeFmulS},
+    {0xFFE0FC00u, 0x1E201800u, Opcode::Div,        DecodeFdivS},
     // RC-FP-003: FADD/FSUB/FMUL/FDIV D (ftype=01 -> base 0x1E6x).
     {0xFFE0FC00u, 0x1E602800u, Opcode::Add,        DecodeFaddD},
     {0xFFE0FC00u, 0x1E603800u, Opcode::Sub,        DecodeFsubD},
@@ -2016,6 +2522,16 @@ const DecodeEntry kDecodeTable[] = {
     {0xFFE7FC00u, 0x6E040400u, Opcode::InsertLane, DecodeInsS},
     {0xFFE7FC00u, 0x0E043C00u, Opcode::ExtractLane,DecodeUmovS},
     {0xFFE0FC00u, 0x4E20D400u, Opcode::Add,        DecodeFadd4S},
+    {0x9FF80C00u, 0x0F000400u, Opcode::Mov,        DecodeMoviImm},
+    // Vector integer: DUP (general), NEG (vector), USHL (vector), AND/ORR/EOR.
+    // DUP leaves imm5 (bits 20:16, element size) free. The bitwise entries fix
+    // the size field (bits 23:20): AND=0010, ORR=1010, EOR=0010 with bit29=1.
+    {0xBFE0FC00u, 0x0E000C00u, Opcode::DupGpr,     DecodeDupGpr},
+    {0xBF3FFC00u, 0x2E20B800u, Opcode::Neg,        DecodeNegVec},
+    {0xBF20FC00u, 0x2E204400u, Opcode::Ushl,       DecodeUshlVec},
+    {0xBFE0FC00u, 0x0E201C00u, Opcode::And,        DecodeAndVec},
+    {0xBFE0FC00u, 0x0EA01C00u, Opcode::Or,         DecodeOrrVec},
+    {0xBFE0FC00u, 0x2E201C00u, Opcode::Xor,        DecodeEorVec},
     // RC-FP-002: FCMP Sn,Sm (bits15-10=001000). FCMPE (bit10=1) stays distinct.
     {0xFFE0FC00u, 0x1E202000u, Opcode::Compare,    DecodeFCmp},
     // RC-FP-003: FCMP Dn,Dm.
@@ -2033,17 +2549,48 @@ const DecodeEntry kDecodeTable[] = {
     // RC-FP-003: LDR/STR D unsigned offset (size bits31:30=11, 8-byte access).
     {0xFFC00000u, 0xFD400000u, Opcode::Load,       DecodeLdrD},
     {0xFFC00000u, 0xFD000000u, Opcode::Store,      DecodeStrD},
-    // RC-FP-002: FCVTZS Wd/Xd,Sn and SCVTF Sd,Wn/Xn. Fixed bits 31-10; the
-    // sf bit is carried in the value, so both widths get an entry each.
+    // FCVTZS Wd/Xd, Sn/Dn (bit22 selects double source).
+    {0xFFFFFC00u, 0x9E380000u, Opcode::Convert,    DecodeFcvtzs},
+    {0xFFFFFC00u, 0x1E380000u, Opcode::Convert,    DecodeFcvtzs},
     {0xFFFFFC00u, 0x9E780000u, Opcode::Convert,    DecodeFcvtzs},
     {0xFFFFFC00u, 0x1E780000u, Opcode::Convert,    DecodeFcvtzs},
+    // FCVTZU Wd/Xd, Sn/Dn.
+    {0xFFFFFC00u, 0x9E390000u, Opcode::Convert,    DecodeFcvtzu},
+    {0xFFFFFC00u, 0x1E390000u, Opcode::Convert,    DecodeFcvtzu},
+    {0xFFFFFC00u, 0x9E790000u, Opcode::Convert,    DecodeFcvtzu},
+    {0xFFFFFC00u, 0x1E790000u, Opcode::Convert,    DecodeFcvtzu},
+    // FCVTZS/FCVTZU Wd/Xd, Sn/Dn, #fbits (fixed-point, bits 23:16 = 0x18/0x19
+    // plus bit22 for double source; immh:immb in bits15:10 is free).
+    {0xFFFF0000u, 0x9E180000u, Opcode::Convert,    DecodeFcvtzsFixed},
+    {0xFFFF0000u, 0x1E180000u, Opcode::Convert,    DecodeFcvtzsFixed},
+    {0xFFFF0000u, 0x9E580000u, Opcode::Convert,    DecodeFcvtzsFixed},
+    {0xFFFF0000u, 0x1E580000u, Opcode::Convert,    DecodeFcvtzsFixed},
+    {0xFFFF0000u, 0x9E190000u, Opcode::Convert,    DecodeFcvtzuFixed},
+    {0xFFFF0000u, 0x1E190000u, Opcode::Convert,    DecodeFcvtzuFixed},
+    {0xFFFF0000u, 0x9E590000u, Opcode::Convert,    DecodeFcvtzuFixed},
+    {0xFFFF0000u, 0x1E590000u, Opcode::Convert,    DecodeFcvtzuFixed},
+    // SCVTF/UCVTF Sd/Dd, Wn/Xn, #fbits (fixed-point, bits 23:16 = 0x02/0x03
+    // plus bit22 for double destination; immh:immb in bits15:10 is free).
+    {0xFFFF0000u, 0x9E020000u, Opcode::Convert,    DecodeScvtfFixed},
+    {0xFFFF0000u, 0x1E020000u, Opcode::Convert,    DecodeScvtfFixed},
+    {0xFFFF0000u, 0x9E420000u, Opcode::Convert,    DecodeScvtfFixed},
+    {0xFFFF0000u, 0x1E420000u, Opcode::Convert,    DecodeScvtfFixed},
+    {0xFFFF0000u, 0x9E030000u, Opcode::Convert,    DecodeUcvtfFixed},
+    {0xFFFF0000u, 0x1E030000u, Opcode::Convert,    DecodeUcvtfFixed},
+    {0xFFFF0000u, 0x9E430000u, Opcode::Convert,    DecodeUcvtfFixed},
+    {0xFFFF0000u, 0x1E430000u, Opcode::Convert,    DecodeUcvtfFixed},
+    // SCVTF Sd/Dd, Wn/Xn (bit22 selects double destination).
     {0xFFFFFC00u, 0x9E220000u, Opcode::Convert,    DecodeScvtf},
     {0xFFFFFC00u, 0x1E220000u, Opcode::Convert,    DecodeScvtf},
-    // RC-FP-003: FCVTZS Wd/Xd,Dn and SCVTF Dd,Wn/Xn (bit16=1 for double).
-    {0xFFFFFC00u, 0x9E790000u, Opcode::Convert,    DecodeFcvtzs},
-    {0xFFFFFC00u, 0x1E790000u, Opcode::Convert,    DecodeFcvtzs},
-    {0xFFFFFC00u, 0x9E230000u, Opcode::Convert,    DecodeScvtf},
-    {0xFFFFFC00u, 0x1E230000u, Opcode::Convert,    DecodeScvtf},
+    {0xFFFFFC00u, 0x9E620000u, Opcode::Convert,    DecodeScvtf},
+    {0xFFFFFC00u, 0x1E620000u, Opcode::Convert,    DecodeScvtf},
+    // UCVTF Sd/Dd, Wn/Xn.
+    {0xFFFFFC00u, 0x9E230000u, Opcode::Convert,    DecodeUcvtf},
+    {0xFFFFFC00u, 0x1E230000u, Opcode::Convert,    DecodeUcvtf},
+    {0xFFFFFC00u, 0x9E630000u, Opcode::Convert,    DecodeUcvtf},
+    {0xFFFFFC00u, 0x1E630000u, Opcode::Convert,    DecodeUcvtf},
+    // UCVTF Sd, Sn (SIMD scalar, integer): unsigned S register -> F32.
+    {0xFFFFFC00u, 0x7E21D800u, Opcode::UcvtfScalar, DecodeUcvtfScalar},
     // SVC #imm16: 1101 0100 000 imm16 00001. Distinct mask, no alias.
     {0xFFE0001Fu, 0xD4000001u, Opcode::Svc,        DecodeSvc},
     // LDP/STP 64-bit (bits 31-22 fixed) — placed before LDR/STR to avoid alias.
@@ -2135,6 +2682,14 @@ common::Result<std::unique_ptr<ir::Module>> Translate(
         word_first_ir.push_back(bb->instructions().size());
 
         if (!DecodeAndEmit(word, guest_addr, cache, bb)) {
+            if (!options.strict_decode) {
+                static std::unordered_set<u32> seen_undef;
+                if (seen_undef.size() < 300 && seen_undef.insert(word).second) {
+                    std::fprintf(stderr, "[translator] undefined opcode 0x%08x at 0x%llx\n",
+                                 static_cast<unsigned>(word),
+                                 static_cast<unsigned long long>(guest_addr));
+                }
+            }
             if (options.strict_decode) {
                 return common::Error{"unimplemented opcode: 0x" +
                                      std::to_string(word)};

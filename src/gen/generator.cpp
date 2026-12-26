@@ -907,6 +907,28 @@ bool Generator::ProcessModule(const NsoModule& module) {
         imm = (w >> 10) & 0xFFFu;
         return true;
     };
+    auto DecodeLogicalImm = [](uint32_t n, uint32_t immr, uint32_t imms) -> uint64_t {
+        uint32_t combined = (n << 6) | ((~imms) & 0x3Fu);
+        int len = 31 - __builtin_clz(combined);
+        if (len < 1) return 0;
+        uint32_t esize = 1u << len;
+        uint32_t levels = esize - 1u;
+        uint32_t s = imms & levels;
+        uint32_t r = immr & levels;
+        uint64_t welem = (s + 1u == 64u) ? ~0ULL : ((1ULL << (s + 1u)) - 1u);
+        uint64_t rot;
+        if (esize == 64u) {
+            rot = r == 0 ? welem : ((welem >> r) | (welem << (64u - r)));
+        } else {
+            uint64_t emask = (1ULL << esize) - 1u;
+            rot = r == 0 ? welem : (((welem >> r) | (welem << (esize - r))) & emask);
+        }
+        uint64_t result = 0;
+        for (uint32_t shift = 0; shift < 64u; shift += esize) {
+            result |= rot << shift;
+        }
+        return result;
+    };
     for (size_t i = 0; i < num_words; ++i) {
         const uint32_t adr = ReadLe32(text_data + i * 4u);
         if ((adr & 0x9F000000u) != 0x10000000u) continue;  // ADR
@@ -951,7 +973,7 @@ bool Generator::ProcessModule(const NsoModule& module) {
                 continue;
             }
             add_rd = wk & 0x1Fu;
-            for (size_t b = k + 1; b < num_words && b <= k + 2; ++b) {
+            for (size_t b = k + 1; b < num_words && b <= k + 8; ++b) {
                 const uint32_t wb = ReadLe32(text_data + b * 4u);
                 if ((wb & 0xFFFFFC1Fu) == 0xD61F0000u &&
                     ((wb >> 5) & 0x1Fu) == add_rd) {
@@ -963,45 +985,193 @@ bool Generator::ProcessModule(const NsoModule& module) {
         }
         if (br_idx == 0) continue;
 
-        // Find the rodata table address loaded into table_reg just before LDRB.
+        // Find the rodata table address loaded into table_reg before LDRB.
+        // Compilers may hoist the ADRP/ADD pair far above the branch (large
+        // functions), so scan a wide window back to the nearest ADRP whose
+        // computed address is inside a loaded section.
         uint64_t table_image_off = 0;
-        bool have_add = false;
-        uint64_t add_imm = 0;
         bool resolved = false;
-        for (size_t q = ldr_idx; q-- > 0 && ldr_idx - q <= 64;) {
+        for (size_t q = ldr_idx; q-- > 0 && ldr_idx - q <= 4096;) {
             const uint32_t wq = ReadLe32(text_data + q * 4u);
-            if ((wq & 0x9F00001Fu) == (0x90000000u | table_reg)) {  // ADRP Xtable
-                const uint64_t immlo = (wq >> 29) & 0x3u;
-                const uint64_t immhi = (wq >> 5) & 0x7FFFFu;
-                const int64_t imm = sign_extend((immhi << 2) | immlo, 21);
-                const uint64_t q_pc = text_base + static_cast<uint64_t>(q) * 4u;
-                const uint64_t page = q_pc & ~0xFFFULL;
-                const uint64_t target_page = static_cast<uint64_t>(
-                    static_cast<int64_t>(page) + (imm << 12));
-                const uint64_t page_off = target_page - module_base;
-                table_image_off = page_off + (have_add ? add_imm : 0);
-                resolved = true;
-                break;
+            if ((wq & 0x9F00001Fu) != (0x90000000u | table_reg)) continue;  // ADRP Xtable
+            const uint64_t immlo = (wq >> 29) & 0x3u;
+            const uint64_t immhi = (wq >> 5) & 0x7FFFFu;
+            const int64_t imm = sign_extend((immhi << 2) | immlo, 21);
+            const uint64_t q_pc = text_base + static_cast<uint64_t>(q) * 4u;
+            const uint64_t page = q_pc & ~0xFFFULL;
+            const uint64_t target_page = static_cast<uint64_t>(
+                static_cast<int64_t>(page) + (imm << 12));
+            const uint64_t page_off = target_page - module_base;
+            uint64_t addend = 0;
+            for (size_t a = q + 1; a < ldr_idx && a <= q + 6; ++a) {
+                const uint32_t wa = ReadLe32(text_data + a * 4u);
+                if ((wa & 0xFF800000u) == 0x91000000u &&  // ADD Xd, Xn, #imm12
+                    ((wa >> 5) & 0x1Fu) == table_reg &&
+                    (wa & 0x1Fu) == table_reg) {
+                    addend = (wa >> 10) & 0xFFFu;
+                    break;
+                }
             }
-            if ((wq & 0xFF800000u) == 0x91000000u &&  // ADD Xd, Xn, #imm12
-                ((wq >> 5) & 0x1Fu) == table_reg &&
-                (wq & 0x1Fu) == table_reg) {
-                add_imm = (wq >> 10) & 0xFFFu;
-                have_add = true;
-                continue;
-            }
+            const uint64_t candidate = page_off + addend;
+            uint8_t probe = 0;
+            if (!ImageByteAt(candidate, probe)) continue;
+            table_image_off = candidate;
+            resolved = true;
+            break;
         }
         if (!resolved) continue;
 
         uint32_t table_len = 0;
-        uint32_t cmp_reg = 0;
-        uint32_t cmp_imm = 0;
-        for (size_t q = i; q-- > 0 && i - q <= 8;) {
+        uint32_t index_mask_len = 0;
+        for (size_t q = i; q-- > 0 && i - q <= 16;) {
             const uint32_t wq = ReadLe32(text_data + q * 4u);
-            if (IsCmpImm(wq, cmp_reg, cmp_imm) && cmp_reg == index_reg) {
-                table_len = cmp_imm + 1;
+            if ((wq & 0x7F800000u) == 0x12000000u &&  // AND Xd/Wd, Xn, #imm (opc=00)
+                (wq & 0x1Fu) == index_reg) {
+                const uint32_t n = (wq >> 22) & 0x1u;
+                const uint32_t immr = (wq >> 16) & 0x3Fu;
+                const uint32_t imms = (wq >> 10) & 0x3Fu;
+                uint64_t mask = DecodeLogicalImm(n, immr, imms);
+                if ((wq >> 31) == 0) mask &= 0xFFFFFFFFULL;
+                if (mask > 0 && mask <= 0xFFu) {
+                    index_mask_len = static_cast<uint32_t>(mask) + 1u;
+                }
                 break;
             }
+        }
+        // The switch index may be copied or masked from the compared register,
+        // for example `cmp w10, #imm; and w10, w27, #0xff; and x9, x27, #0xff;
+        // ldrh [x28, x9, lsl #1]`. Build the equivalence class of index_reg
+        // over simple copies/extracts and find a CMP on any member.
+        std::vector<std::pair<uint32_t, uint32_t>> alias_edges;
+        std::vector<std::pair<size_t, std::pair<uint32_t, uint32_t>>> cmp_candidates;
+        for (size_t q = i; q-- > 0 && i - q <= 64;) {
+            const uint32_t wq = ReadLe32(text_data + q * 4u);
+            uint32_t creg = 0, cimm = 0;
+            if (IsCmpImm(wq, creg, cimm)) {
+                cmp_candidates.push_back({q, {creg, cimm}});
+                continue;
+            }
+            uint32_t dst = 0, src = 0;
+            bool is_copy = false;
+            if ((wq & 0xFFE0FFE0u) == 0x2A0003E0u ||
+                (wq & 0xFFE0FFE0u) == 0xAA0003E0u) {  // MOV Xd/Wd, Xm/Wm (ORR with XZR/WZR)
+                dst = wq & 0x1Fu;
+                src = (wq >> 16) & 0x1Fu;
+                is_copy = true;
+            } else if ((wq & 0x7F800000u) == 0x12000000u ||  // AND Xd/Wd, Xn, #imm (opc=00)
+                       (wq & 0x7F800000u) == 0x53000000u ||  // UBFM/UBFX/LSR/LSL Xd/Wd, Xn, #imm
+                       (wq & 0x7F800000u) == 0x13000000u) {  // SBFM/SBFX/ASR Xd/Wd, Xn, #imm
+                dst = wq & 0x1Fu;
+                src = (wq >> 5) & 0x1Fu;
+                is_copy = true;
+            }
+            if (is_copy && dst != src) alias_edges.push_back({dst, src});
+        }
+        std::vector<uint32_t> group{index_reg};
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto& e : alias_edges) {
+                auto in_group = [&](uint32_t r) {
+                    for (uint32_t g : group) if (g == r) return true;
+                    return false;
+                };
+                if (in_group(e.first) && !in_group(e.second)) {
+                    group.push_back(e.second);
+                    changed = true;
+                } else if (in_group(e.second) && !in_group(e.first)) {
+                    group.push_back(e.first);
+                    changed = true;
+                }
+            }
+        }
+        // A guard bounds the table. Two common forms:
+        //   (a) `cmp idx, #N; b.ls dispatch` where the branch targets the
+        //       dispatch block start (the block that contains the ADR);
+        //   (b) `cmp idx, #N; b.hi default` placed directly before the
+        //       dispatch block (falls through into the dispatch if idx <= N).
+        // The guard can sit far before the ADR (the index is normalized
+        // earlier), while unrelated CMPs on the same register can be much
+        // closer, so scan back further. Find the true start of the block
+        // containing the ADR by walking back to the previous terminator.
+        uint32_t guard_table_len = 0;
+        size_t block_start_idx = i;
+        while (block_start_idx > 0 && i - block_start_idx < 16) {
+            const uint32_t wp = ReadLe32(text_data + (block_start_idx - 1) * 4u);
+            const bool terminator =
+                (wp & 0xFC000000u) == 0x14000000u ||  // B
+                (wp & 0xFF000010u) == 0x54000000u ||  // B.cond
+                (wp & 0x7F000000u) == 0x34000000u ||  // CBZ
+                (wp & 0x7F000000u) == 0x35000000u ||  // CBNZ
+                (wp & 0x7F000000u) == 0x36000000u ||  // TBZ
+                (wp & 0x7F000000u) == 0x37000000u ||  // TBNZ
+                (wp & 0xFFFFFC1Fu) == 0xD61F0000u ||  // BR
+                (wp & 0xFFFFFC1Fu) == 0xD65F0000u;    // RET
+            if (terminator) break;
+            --block_start_idx;
+        }
+        const int64_t block_start_pc = static_cast<int64_t>(block_start_idx) * 4;
+        auto CondBranchTarget = [&](size_t idx, int64_t& target) -> bool {
+            const uint32_t w = ReadLe32(text_data + idx * 4u);
+            const int64_t pc = static_cast<int64_t>(idx) * 4;
+            int64_t imm = 0;
+            if ((w & 0xFF000010u) == 0x54000000u) {  // B.cond
+                imm = sign_extend((w >> 5) & 0x7FFFFu, 19);
+            } else if ((w & 0x7F000000u) == 0x34000000u ||
+                       (w & 0x7F000000u) == 0x35000000u) {  // CBZ / CBNZ
+                imm = sign_extend((w >> 5) & 0x7FFFFu, 19);
+            } else if ((w & 0x7F000000u) == 0x36000000u ||
+                       (w & 0x7F000000u) == 0x37000000u) {  // TBZ / TBNZ
+                imm = sign_extend((w >> 5) & 0x3FFFu, 14);
+            } else {
+                return false;
+            }
+            target = pc + imm * 4;
+            return true;
+        };
+        for (size_t q = i; q-- > 0 && i - q <= 1024 && guard_table_len == 0;) {
+            const uint32_t wq = ReadLe32(text_data + q * 4u);
+            uint32_t creg = 0, cimm = 0;
+            if (!IsCmpImm(wq, creg, cimm)) continue;
+            bool in_group = false;
+            for (uint32_t g : group) {
+                if (g == creg) { in_group = true; break; }
+            }
+            if (!in_group) continue;
+            for (size_t b = q + 1; b <= q + 4 && b < num_words; ++b) {
+                int64_t target = 0;
+                if (!CondBranchTarget(b, target)) continue;
+                const uint32_t wb = ReadLe32(text_data + b * 4u);
+                const bool is_bcond = (wb & 0xFF000010u) == 0x54000000u;
+                const uint32_t cond = wb & 0xFu;
+                const bool in_range_guard = target == block_start_pc;
+                const bool out_of_range_guard =
+                    is_bcond && b + 1 == block_start_idx &&
+                    (cond == 8u || cond == 12u) && target != block_start_pc;
+                if (in_range_guard || out_of_range_guard) {
+                    const uint32_t candidate_len = cimm + 1;
+                    if (candidate_len <= 256) guard_table_len = candidate_len;
+                    break;
+                }
+            }
+        }
+        if (index_mask_len != 0 && index_mask_len <= 8) {
+            table_len = index_mask_len;
+        } else if (guard_table_len != 0) {
+            table_len = guard_table_len;
+        } else {
+            for (const auto& c : cmp_candidates) {
+                for (uint32_t g : group) {
+                    if (c.second.first == g) {
+                        const uint32_t candidate_len = c.second.second + 1;
+                        if (index_mask_len != 0 && candidate_len > index_mask_len) break;
+                        table_len = candidate_len;
+                        break;
+                    }
+                }
+                if (table_len != 0) break;
+            }
+            if (table_len == 0 && index_mask_len != 0) table_len = index_mask_len;
         }
         if (table_len == 0 || table_len > 256) table_len = 32;
         for (uint32_t e = 0; e < table_len; ++e) {
@@ -1049,7 +1219,7 @@ bool Generator::ProcessModule(const NsoModule& module) {
         for (size_t k = i + 1; k < num_words && k <= i + 4; ++k) {
             const uint32_t wk = ReadLe32(text_data + k * 4u);
             if ((wk & 0xFF800000u) != 0x91000000u) continue;  // ADD (imm)
-            if (((wk >> 5) & 0x1Fu) != rd || (wk & 0x1Fu) != rd) continue;
+            if (((wk >> 5) & 0x1Fu) != rd) continue;  // source must be the ADRP register
             const uint64_t imm12 = (wk >> 10) & 0xFFFu;
             const uint64_t shift = (wk >> 22) & 0x1u;
             const int64_t addend =
